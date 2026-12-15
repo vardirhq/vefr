@@ -2,10 +2,16 @@
 
 ## Today: the light path
 
+Both commands share one pipeline and differ only at the end:
+
 ```
 target ──► source::load ──► reader::extract ──► render::to_markdown ──► stdout
            (URL/file/stdin)  (readability or      (title, meta line,     (Markdown, or
                               whole-page cleanup)  body)                  termimad-styled)
+                                                         │
+                                                         └──► layout::layout ──► tui (Ratatui)
+                                                              (wrapped lines +    `vefr [url]`
+                                                               link positions)
 ```
 
 | Module          | Responsibility                                                                                     |
@@ -14,6 +20,8 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/source.rs` | Loads HTML: `reqwest` (rustls, gzip/brotli, charset detection), files, stdin. Follows `<meta refresh>` up to 5 hops. |
 | `src/reader.rs` | `extract()` produces a `Page`. Reader mode uses `dom_smoothie`. Full mode removes `<head>`, scripts and empty links, and makes links absolute. |
 | `src/render.rs` | Builds the Markdown document and prints it styled. Removes a duplicated title heading.              |
+| `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
+| `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
 
 Design choices:
 
@@ -22,6 +30,11 @@ Design choices:
   gives exactly what you saw on screen.
 - **Piping changes the default.** Interactive use gets styling, while scripts and
   redirects get plain Markdown, like `ls` and `git` do.
+- **Our own layout for the TUI.** Link hints need to know exactly where each
+  link lands after wrapping, and an off-the-shelf Markdown renderer doesn't
+  expose that. `layout.rs` is small and only covers what `htmd` produces.
+- **History keeps the HTML.** Each history entry stores the fetched document,
+  so back/forward and the reader/full toggle never refetch. `R` reloads.
 - **Fall back instead of failing.** If readability can't find an article, Vefr
   converts the whole page and doesn't error.
 

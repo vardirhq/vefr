@@ -1,8 +1,10 @@
 //! vefr — the web, without the window.
 
+mod layout;
 mod reader;
 mod render;
 mod source;
+mod tui;
 
 use std::io::IsTerminal;
 
@@ -10,10 +12,29 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "vefr", version, about = "The web, without the window.")]
+#[command(
+    name = "vefr",
+    version,
+    about = "The web, without the window.",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+
+    #[command(flatten)]
+    browse: BrowseArgs,
+}
+
+/// `vefr [target]`: open the interactive reader.
+#[derive(clap::Args)]
+struct BrowseArgs {
+    /// URL, local HTML file, or `-` for stdin. Omit to start with an empty page.
+    target: Option<String>,
+
+    /// Start in full-page view instead of reader view.
+    #[arg(long)]
+    full: bool,
 }
 
 #[derive(Subcommand)]
@@ -58,8 +79,32 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Read(args) => read(args),
+        Some(Command::Read(args)) => read(args),
+        None => browse(cli.browse),
     }
+}
+
+fn browse(args: BrowseArgs) -> Result<()> {
+    // Not on a terminal (piped or redirected): behave like `vefr read --markdown`.
+    if !std::io::stdout().is_terminal() {
+        let Some(target) = args.target else {
+            anyhow::bail!(
+                "no URL given (stdout is not a terminal, so there is no interactive mode)"
+            );
+        };
+        return read(ReadArgs {
+            target,
+            markdown: true,
+            styled: false,
+            full: args.full,
+            width: None,
+            base: None,
+        });
+    }
+    if args.target.as_deref() == Some("-") {
+        anyhow::bail!("reading stdin isn't supported in interactive mode; use `vefr read -`");
+    }
+    tui::run(args.target, args.full)
 }
 
 fn read(args: ReadArgs) -> Result<()> {

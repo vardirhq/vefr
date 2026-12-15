@@ -12,13 +12,20 @@ Each stage should be useful by itself.
 - [ ] Pager when output is taller than the terminal
 - [ ] `--json` output (title, metadata, Markdown, links) for scripts and agents
 
-## 0.2: interactive reader (Ratatui)
+## 0.2: interactive reader (Ratatui) ✅ mostly
 
-- [ ] Scrollable view with vim keys (`j`/`k`, `gg`/`G`, `/` search)
-- [ ] Link hints: `f` labels every link; typing a label follows it
-- [ ] Back/forward history; history and bookmarks in SQLite
+- [x] Scrollable view with vim keys (`j`/`k`, `d`/`u`, `gg`/`G`)
+- [x] Search with `/`, `n`, `N`
+- [x] Link hints: `f` labels visible links; typing a label follows it
+- [x] Back/forward history (in memory), reload
+- [x] Open/edit URL prompt (`o` / `O`)
+- [x] Toggle reader and full-page view without refetching
+- [ ] Load pages in the background, so the UI stays responsive and loads can be cancelled
+- [ ] Highlight search matches
+- [ ] Same-page anchors (`#section` links)
+- [ ] Mouse: wheel scrolling and clickable links
+- [ ] Persistent history and bookmarks in SQLite
 - [ ] Tabs
-- [ ] Toggle reader and full-page view without refetching
 
 ## 0.3: the heavy path (headless Chromium over CDP)
 
