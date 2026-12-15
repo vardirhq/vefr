@@ -1,0 +1,43 @@
+# Roadmap
+
+Each stage should be useful by itself.
+
+## 0.1: `vefr read` ✅
+
+- [x] Fetch URLs, local files and stdin
+- [x] Readability extraction, with a whole-page fallback (`--full`)
+- [x] Markdown output; styled terminal output when interactive
+- [x] Meta-refresh redirects, absolute links in full mode
+- [ ] Inline image references as terminal images (Kitty / Sixel / Unicode blocks)
+- [ ] Pager when output is taller than the terminal
+- [ ] `--json` output (title, metadata, Markdown, links) for scripts and agents
+
+## 0.2: interactive reader (Ratatui)
+
+- [ ] Scrollable view with vim keys (`j`/`k`, `gg`/`G`, `/` search)
+- [ ] Link hints: `f` labels every link; typing a label follows it
+- [ ] Back/forward history; history and bookmarks in SQLite
+- [ ] Tabs
+- [ ] Toggle reader and full-page view without refetching
+
+## 0.3: the heavy path (headless Chromium over CDP)
+
+- [ ] Launch and manage headless Chromium
+- [ ] Render the accessibility tree as widgets (see [ARCHITECTURE.md](ARCHITECTURE.md))
+- [ ] Forms: focus, typing, submitting
+- [ ] Cookies and persistent sessions (stay logged in)
+- [ ] Detect when a page needs JavaScript and switch to the heavy path
+
+## Later, maybe
+
+- Command palette (`:`)
+- Pipe the selection or page into a shell command
+- Per-site preferences (always reader mode, always JavaScript, ...)
+- TOML config and custom keybindings
+- Workspaces and saved sessions
+
+## Not planned
+
+- **Pixel-faithful "visual mode".** [Carbonyl](https://github.com/fathyb/carbonyl)
+  already does this well.
+- **Our own layout or rendering engine.**
