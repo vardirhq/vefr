@@ -1,0 +1,84 @@
+# Architecture
+
+## Today: the light path
+
+Both commands share one pipeline and differ only at the end:
+
+```
+target ──► source::load ──► reader::extract ──► render::to_markdown ──► stdout
+           (URL/file/stdin)  (readability or      (title, meta line,     (Markdown, or
+                              whole-page cleanup)  body)                  termimad-styled)
+                                                         │
+                                                         └──► layout::layout ──► tui (Ratatui)
+                                                              (wrapped lines +    `vefr [url]`
+                                                               link positions)
+```
+
+| Module          | Responsibility                                                                                     |
+| --------------- | -------------------------------------------------------------------------------------------------- |
+| `src/main.rs`   | CLI (clap). Chooses Markdown or styled output, depending on flags and whether stdout is a terminal. |
+| `src/source.rs` | Loads HTML: `reqwest` (rustls, gzip/brotli, charset detection), files, stdin. Follows `<meta refresh>` up to 5 hops. |
+| `src/reader.rs` | `extract()` produces a `Page`. Reader mode uses `dom_smoothie`. Full mode removes `<head>`, scripts and empty links, and makes links absolute. |
+| `src/render.rs` | Builds the Markdown document and prints it styled. Removes a duplicated title heading.              |
+| `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
+| `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
+
+Design choices:
+
+- **Markdown is the internal format.** Every output, styled terminal text
+  included, is rendered from the same Markdown, so `vefr read url > file.md`
+  gives exactly what you saw on screen.
+- **Piping changes the default.** Interactive use gets styling, while scripts and
+  redirects get plain Markdown, like `ls` and `git` do.
+- **Our own layout for the TUI.** Link hints need to know exactly where each
+  link lands after wrapping, and an off-the-shelf Markdown renderer doesn't
+  expose that. `layout.rs` is small and only covers what `htmd` produces.
+- **Loads run on a worker thread.** Each load gets an id and sends its result
+  back over a channel. The UI only accepts the result whose id matches the
+  load in flight, so cancelling (`Esc`) or starting another load makes older
+  results stale; they're dropped when they arrive. The event loop polls input
+  every 80 ms to animate the spinner and collect results.
+- **History keeps the HTML.** Each history entry stores the fetched document,
+  so back/forward and the reader/full toggle never refetch. `R` reloads.
+- **Fall back instead of failing.** If readability can't find an article, Vefr
+  converts the whole page and doesn't error.
+
+## Planned: two engines
+
+A full headless browser costs hundreds of MB per instance, and most reading
+doesn't need one. So Vefr will keep two paths:
+
+- **Light path** (today): plain HTTP and HTML parsing, no JavaScript. Fast and
+  small. Enough for docs, articles, blogs and forums.
+- **Heavy path** (planned): headless Chromium driven over the Chrome DevTools
+  Protocol (CDP). Used when a page needs JavaScript, either detected or on a
+  keypress.
+
+## Planned: render the accessibility tree, not the DOM
+
+Modern markup is mostly anonymous `<div>`s, so turning the DOM into terminal
+widgets means a lot of guesswork. Browsers already compute a semantic view of
+every page for screen readers: the **accessibility tree**, made of nodes with
+roles (`button`, `link`, `textbox`, `heading`, `table`, `checkbox`), names and
+states. CDP exposes it through the `Accessibility` domain
+(`Accessibility.getFullAXTree`).
+
+The heavy path will render that tree directly as Ratatui widgets:
+
+| AX role                      | Terminal widget                                  |
+| ---------------------------- | ------------------------------------------------ |
+| `heading`                    | Styled heading line                              |
+| `link`                       | Hint-labelled link (Vimium-style `f` to follow)  |
+| `button`                     | `[ Label ]`, activatable                          |
+| `textbox` / `searchbox`      | Inline input field                               |
+| `checkbox` / `radio`         | `[x]` / `(•)`                                    |
+| `table`, `row`, `cell`       | Ratatui `Table`                                  |
+| `list`, `listitem`           | Bulleted list                                    |
+| `img` with a name            | Alt text, or an inline image (Kitty/Sixel)       |
+
+Actions go back through CDP (`DOM.focus`, `Input.dispatchKeyEvent`, clicks on
+the node's backend ID), and a re-fetched tree updates the view as the page
+changes.
+
+A side effect: sites with good accessibility will look good in Vefr, and sites
+without it won't.

@@ -1,0 +1,123 @@
+//! vefr — the web, without the window.
+
+mod layout;
+mod reader;
+mod render;
+mod source;
+mod tui;
+
+use std::io::IsTerminal;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "vefr",
+    version,
+    about = "The web, without the window.",
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    browse: BrowseArgs,
+}
+
+/// `vefr [target]`: open the interactive reader.
+#[derive(clap::Args)]
+struct BrowseArgs {
+    /// URL, local HTML file, or `-` for stdin. Omit to start with an empty page.
+    target: Option<String>,
+
+    /// Start in full-page view instead of reader view.
+    #[arg(long)]
+    full: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fetch a page and show its main content as readable text.
+    Read(ReadArgs),
+}
+
+#[derive(clap::Args)]
+struct ReadArgs {
+    /// URL, local HTML file, or `-` for HTML on stdin.
+    target: String,
+
+    /// Print Markdown instead of styled terminal output.
+    /// This is the default when stdout is not a terminal.
+    #[arg(short, long)]
+    markdown: bool,
+
+    /// Force styled terminal output, even when piped.
+    #[arg(long, conflicts_with = "markdown")]
+    styled: bool,
+
+    /// Convert the whole page instead of extracting the main content.
+    #[arg(long)]
+    full: bool,
+
+    /// Wrap styled output at this many columns (default: terminal width, max 100).
+    #[arg(short, long)]
+    width: Option<usize>,
+
+    /// Base URL for resolving relative links when reading a file or stdin.
+    #[arg(long)]
+    base: Option<String>,
+}
+
+fn main() {
+    if let Err(err) = run(Cli::parse()) {
+        eprintln!("vefr: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Some(Command::Read(args)) => read(args),
+        None => browse(cli.browse),
+    }
+}
+
+fn browse(args: BrowseArgs) -> Result<()> {
+    // Not on a terminal (piped or redirected): behave like `vefr read --markdown`.
+    if !std::io::stdout().is_terminal() {
+        let Some(target) = args.target else {
+            anyhow::bail!(
+                "no URL given (stdout is not a terminal, so there is no interactive mode)"
+            );
+        };
+        return read(ReadArgs {
+            target,
+            markdown: true,
+            styled: false,
+            full: args.full,
+            width: None,
+            base: None,
+        });
+    }
+    if args.target.as_deref() == Some("-") {
+        anyhow::bail!("reading stdin isn't supported in interactive mode; use `vefr read -`");
+    }
+    tui::run(args.target, args.full)
+}
+
+fn read(args: ReadArgs) -> Result<()> {
+    let doc = source::load(&args.target)?;
+    let base = args.base.as_deref().or(doc.url.as_deref());
+    let page = reader::extract(&doc.html, base, !args.full)?;
+    let markdown = render::to_markdown(&page);
+
+    let styled = args.styled || (!args.markdown && std::io::stdout().is_terminal());
+    if styled {
+        render::print_styled(&markdown, args.width);
+    } else {
+        print!("{markdown}");
+    }
+    Ok(())
+}

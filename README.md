@@ -1,1 +1,132 @@
-# vefr
+# Vefr
+
+**The web, without the window.**
+
+Vefr (Old Norse for *web* or *fabric*) is a terminal-first web browser. It doesn't
+squeeze a graphical page into a grid of characters. It works out what a page
+*means* (its article, headings, links and forms) and shows that the way a
+terminal shows things best.
+
+> **Status: early.** Vefr has a keyboard-driven reader (`vefr <url>`) and a
+> converter that turns pages into Markdown (`vefr read <url>`). It doesn't run
+> JavaScript yet. See the [roadmap](docs/ROADMAP.md).
+
+## Install
+
+Needs a recent stable Rust toolchain (Rust 1.88 or newer).
+
+```sh
+cargo install --git https://github.com/vardirhq/vefr
+```
+
+Or from a checkout:
+
+```sh
+cargo build --release
+./target/release/vefr --help
+```
+
+## Usage
+
+### Browse
+
+```sh
+vefr https://blog.rust-lang.org/      # open the interactive reader
+vefr news.ycombinator.com --full      # start in full-page view
+vefr                                  # start empty; press `o` to open a URL
+```
+
+| Key                         | Action                                             |
+| --------------------------- | -------------------------------------------------- |
+| `j` / `k`, `↓` / `↑`        | Scroll one line                                    |
+| `d` / `u` (or `Ctrl-d/u`)   | Scroll half a page                                 |
+| `Space` / `b`, `PgDn`/`PgUp`| Scroll a full page                                 |
+| `gg` / `G`, `Home` / `End`  | Top / bottom                                       |
+| `f`                         | Label visible links; type a label to follow it     |
+| `H` / `L`, `←` / `→`, `Backspace` | Back / forward                               |
+| `o` / `O`                   | Open a URL / edit the current URL                  |
+| `/`, then `n` / `N`         | Search; next / previous match                      |
+| `r`                         | Switch between reader view and full page (no refetch) |
+| `R`                         | Reload                                             |
+| `?`                         | Show key summary                                   |
+| `q`, `Ctrl-c`               | Quit                                               |
+| `Esc`                       | Cancel a page load, prompt or link hints           |
+
+Pages load in the background: you can keep reading, and a spinner in the
+status bar shows progress until the new page arrives.
+
+When stdout isn't a terminal, `vefr <url>` prints Markdown like
+`vefr read --markdown`, so `vefr example.com > page.md` works.
+
+### Read and convert
+
+```sh
+# Read an article in the terminal
+vefr read https://blog.rust-lang.org/2024/11/28/Rust-1.83.0.html
+
+# Save a page as Markdown (piped output is Markdown automatically)
+vefr read https://example.com/post > post.md
+
+# Bare hosts work; https is assumed
+vefr read example.com
+
+# Convert the whole page, not just the main content
+vefr read news.ycombinator.com --full
+
+# Read local HTML, or HTML from stdin
+vefr read saved-page.html
+curl -s https://example.com | vefr read - --base https://example.com
+```
+
+### `vefr read` options
+
+| Option            | What it does                                                                     |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `<target>`        | A URL, a bare host (`example.com`), a local HTML file, or `-` for stdin.          |
+| `-m, --markdown`  | Print Markdown. This is the default when stdout isn't a terminal.                |
+| `--styled`        | Print styled terminal output even when piped (for example into `less -R`).       |
+| `--full`          | Skip article extraction and convert the whole page.                              |
+| `-w, --width <N>` | Wrap styled output at `N` columns. Defaults to terminal width, capped at 100.    |
+| `--base <URL>`    | Base URL for resolving relative links when reading a file or stdin.              |
+
+The output starts with the page title, then a line with the byline, site name
+and source URL (when known), then the content.
+
+## How it works
+
+Both modes share the same pipeline:
+
+1. **Load**: fetch over HTTPS (following HTTP and `<meta refresh>` redirects),
+   or read a file or stdin.
+2. **Extract**: a Readability port ([`dom_smoothie`]) finds the main content.
+   If it can't, or with `--full`, the whole page is cleaned up and used instead.
+3. **Convert**: [`htmd`] turns HTML into Markdown.
+4. **Render**: `vefr read` prints the Markdown as is or styled with
+   [`termimad`]. The interactive reader lays out the Markdown itself
+   ([`pulldown-cmark`] → [Ratatui] lines) so it knows where every link is on
+   screen.
+
+No JavaScript runs. Pages that build their content in the browser (many single-page
+apps) will come out empty or thin for now. See the
+[roadmap](docs/ROADMAP.md) for the Chromium-backed path that fixes this.
+
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Development
+
+```sh
+cargo test
+cargo clippy
+cargo run -- read https://example.com
+cargo run -- https://example.com      # interactive
+```
+
+## License
+
+Not yet chosen.
+
+[`dom_smoothie`]: https://crates.io/crates/dom_smoothie
+[`htmd`]: https://crates.io/crates/htmd
+[`termimad`]: https://crates.io/crates/termimad
+[`pulldown-cmark`]: https://crates.io/crates/pulldown-cmark
+[Ratatui]: https://ratatui.rs
