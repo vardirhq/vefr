@@ -33,6 +33,11 @@ Design choices:
 - **Our own layout for the TUI.** Link hints need to know exactly where each
   link lands after wrapping, and an off-the-shelf Markdown renderer doesn't
   expose that. `layout.rs` is small and only covers what `htmd` produces.
+- **Loads run on a worker thread.** Each load gets an id and sends its result
+  back over a channel. The UI only accepts the result whose id matches the
+  load in flight, so cancelling (`Esc`) or starting another load makes older
+  results stale; they're dropped when they arrive. The event loop polls input
+  every 80 ms to animate the spinner and collect results.
 - **History keeps the HTML.** Each history entry stores the fetched document,
   so back/forward and the reader/full toggle never refetch. `R` reloads.
 - **Fall back instead of failing.** If readability can't find an article, Vefr

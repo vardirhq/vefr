@@ -50,7 +50,10 @@ vefr                                  # start empty; press `o` to open a URL
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
 | `q`, `Ctrl-c`               | Quit                                               |
-| `Esc`                       | Cancel a prompt or link hints                      |
+| `Esc`                       | Cancel a page load, prompt or link hints           |
+
+Pages load in the background: you can keep reading, and a spinner in the
+status bar shows progress until the new page arrives.
 
 When stdout isn't a terminal, `vefr <url>` prints Markdown like
 `vefr read --markdown`, so `vefr example.com > page.md` works.

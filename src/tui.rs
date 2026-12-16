@@ -1,5 +1,8 @@
 //! The interactive reader: `vefr [url]`.
 
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -31,7 +34,7 @@ Press `o` to open a URL, or start with `vefr <url>`.
 - `H` / `L` (or `Backspace`): back / forward
 - `o`: open a URL · `O`: edit the current URL
 - `/`: search · `n` / `N`: next / previous match
-- `r`: toggle reader view and full page · `R`: reload
+- `r`: toggle reader view and full page · `R`: reload · `Esc`: cancel loading
 - `q`: quit
 ";
 
@@ -65,6 +68,25 @@ impl Entry {
     }
 }
 
+/// A page load running on a worker thread.
+struct Loading {
+    /// Matches the [`LoadResult`] that belongs to this load; anything else is stale.
+    id: u64,
+    target: String,
+    /// Replace the current page (reload) instead of adding a history entry.
+    replace: bool,
+}
+
+struct LoadResult {
+    id: u64,
+    entry: Result<Entry>,
+}
+
+/// Spinner frames shown while a page loads.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// How often to redraw while waiting for input (drives the spinner).
+const TICK: Duration = Duration::from_millis(80);
+
 enum Mode {
     Normal,
     Hints {
@@ -95,9 +117,12 @@ struct App {
     status: String,
     search: Option<String>,
     pending_g: bool,
-    /// A target to load after the next draw (so "Loading…" is visible),
-    /// and whether it replaces the current page (reload) instead of adding one.
-    pending_load: Option<(String, bool)>,
+    /// The page load in flight, if any. Replacing or clearing it cancels it.
+    loading: Option<Loading>,
+    next_load_id: u64,
+    tx: Sender<LoadResult>,
+    rx: Receiver<LoadResult>,
+    tick: usize,
     start_full: bool,
     quit: bool,
 }
@@ -111,11 +136,8 @@ pub fn run(target: Option<String>, full: bool) -> Result<()> {
 
 impl App {
     fn new(target: Option<String>, full: bool) -> Self {
-        let status = match &target {
-            Some(t) => format!("Loading {t}…"),
-            None => String::new(),
-        };
-        App {
+        let (tx, rx) = channel();
+        let mut app = App {
             history: Vec::new(),
             pos: 0,
             scroll: 0,
@@ -123,13 +145,21 @@ impl App {
             layout_width: None,
             viewport: 0,
             mode: Mode::Normal,
-            status,
+            status: String::new(),
             search: None,
             pending_g: false,
-            pending_load: target.map(|t| (t, false)),
+            loading: None,
+            next_load_id: 0,
+            tx,
+            rx,
+            tick: 0,
             start_full: full,
             quit: false,
+        };
+        if let Some(target) = target {
+            app.start_load(target, false);
         }
+        app
     }
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -138,13 +168,17 @@ impl App {
             self.relayout(text_width(area.width));
             terminal.draw(|f| self.draw(f))?;
 
-            if let Some((target, replace)) = self.pending_load.take() {
-                self.load(&target, replace);
-                continue;
+            // Wait for input, waking regularly to animate the spinner and
+            // to pick up finished loads.
+            if event::poll(TICK)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
+                    _ => {}
+                }
             }
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
-                _ => {}
+            self.tick = self.tick.wrapping_add(1);
+            while let Ok(result) = self.rx.try_recv() {
+                self.finish_load(result);
             }
         }
         Ok(())
@@ -190,14 +224,46 @@ impl App {
     }
 
     fn navigate(&mut self, target: String) {
-        self.status = format!("Loading {target}…");
-        self.pending_load = Some((target, false));
+        self.start_load(target, false);
     }
 
-    fn load(&mut self, target: &str, replace: bool) {
+    /// Fetch and extract `target` on a worker thread. Any load already in
+    /// flight is superseded: its result will be ignored.
+    fn start_load(&mut self, target: String, replace: bool) {
+        let id = self.next_load_id;
+        self.next_load_id += 1;
         let full = self.current().map_or(self.start_full, |e| e.full);
-        match source::load(target).and_then(|doc| Entry::new(doc, full)) {
-            Ok(mut entry) if replace && !self.history.is_empty() => {
+        let tx = self.tx.clone();
+        let t = target.clone();
+        std::thread::spawn(move || {
+            let entry = source::load(&t).and_then(|doc| Entry::new(doc, full));
+            // The receiver is gone only if the app has quit.
+            let _ = tx.send(LoadResult { id, entry });
+        });
+        self.status.clear();
+        self.loading = Some(Loading {
+            id,
+            target,
+            replace,
+        });
+    }
+
+    fn cancel_load(&mut self) -> bool {
+        match self.loading.take() {
+            Some(l) => {
+                self.status = format!("Cancelled {}", l.target);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn finish_load(&mut self, result: LoadResult) {
+        let Some(loading) = self.loading.take_if(|l| l.id == result.id) else {
+            return; // cancelled or superseded
+        };
+        match result.entry {
+            Ok(mut entry) if loading.replace && !self.history.is_empty() => {
                 entry.scroll = self.scroll;
                 self.history[self.pos] = entry;
                 self.status = "Reloaded".into();
@@ -368,6 +434,9 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc => {
+                self.cancel_load();
+            }
             KeyCode::Char('j') | KeyCode::Down => self.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_by(-1),
             KeyCode::Char('d') if ctrl => self.scroll_by(half),
@@ -397,8 +466,7 @@ impl App {
             KeyCode::Char('r') => self.toggle_full(),
             KeyCode::Char('R') => match self.current().and_then(|e| e.doc.url.clone()) {
                 Some(url) => {
-                    self.status = format!("Reloading {url}…");
-                    self.pending_load = Some((url, true));
+                    self.start_load(url, true);
                 }
                 None => self.status = "Nothing to reload".into(),
             },
@@ -499,7 +567,17 @@ impl App {
 
         // Status bar.
         let (mode, msg) = match &self.mode {
-            Mode::Normal => ("NORMAL", self.status.clone()),
+            Mode::Normal => match &self.loading {
+                Some(l) => (
+                    "LOADING",
+                    format!(
+                        "{} {}…  (Esc to cancel)",
+                        SPINNER[self.tick % SPINNER.len()],
+                        l.target
+                    ),
+                ),
+                None => ("NORMAL", self.status.clone()),
+            },
             Mode::Hints { typed, .. } => ("FOLLOW", format!("type a hint {typed}")),
             Mode::Prompt {
                 kind: PromptKind::Open,

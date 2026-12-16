@@ -20,7 +20,7 @@ Each stage should be useful by itself.
 - [x] Back/forward history (in memory), reload
 - [x] Open/edit URL prompt (`o` / `O`)
 - [x] Toggle reader and full-page view without refetching
-- [ ] Load pages in the background, so the UI stays responsive and loads can be cancelled
+- [x] Load pages in the background; `Esc` cancels
 - [ ] Highlight search matches
 - [ ] Same-page anchors (`#section` links)
 - [ ] Mouse: wheel scrolling and clickable links
