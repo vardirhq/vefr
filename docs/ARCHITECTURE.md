@@ -155,10 +155,44 @@ Details that matter on real pages:
   reader and MCP intercept them before navigating, and plain Markdown output
   unwraps them to text.
 
-Next, controls become usable: the page stays open in Chrome, and actions go
-back through CDP to the node's backend ID (`DOM.focus`,
-`Input.insertText`, a click at its box), then a re-fetched tree updates the
-view.
+### Forms: live pages
+
+A page rendered for the accessibility view isn't closed: it stays open in
+Chrome as a **live page**, and `Document.live` holds a `Live { id,
+generation }` handle. `chrome::act(live, node, action)` uses a control by its
+backend DOM node id (the `<id>` in `vefr:control/<kind>/<id>`):
+
+| Action   | CDP                                                                 |
+| -------- | ------------------------------------------------------------------- |
+| `Click`  | `DOM.scrollIntoViewIfNeeded`, `DOM.getBoxModel`, then `Input.dispatchMouseEvent` (moved, pressed, released) at the centre of the border box. With no box (a visually hidden input behind a styled label), `element.click()` instead. |
+| `Type`   | `DOM.resolveNode`, then `Runtime.callFunctionOn` to focus and select the contents, `Input.insertText` (or clear), a `change` event, and with `submit` an Enter key press (`Input.dispatchKeyEvent`). |
+| `Select` | For a native `<select>`, set the option whose text matches (exact, value, prefix, then substring) and fire `input` and `change`; the error lists the options when none match. For anything else (an ARIA combo box), type instead. |
+
+Then it waits: if the main frame starts loading within 500 ms
+(`Page.frameStartedLoading`, `Page.frameRequestedNavigation`), it waits for
+`load` and settles as for a new page; otherwise it settles for at most 3 s.
+Finally it takes a new snapshot: HTML, URL and tree.
+
+- **Generations, not guesses.** Every action bumps the live page's
+  generation. Acting through an older snapshot (a page you went back to) is
+  refused with "reload it" instead of clicking whatever is at that node now.
+- **Events are buffered.** Command replies and events share one websocket;
+  events that arrive while waiting for a reply are kept (up to 1,000), so a
+  navigation that starts before `Input.dispatchMouseEvent` replies isn't missed.
+- **Bounded.** At most six live pages stay open; the least recently used is
+  closed. The browser is only replaced when the connection itself fails, not
+  when a page or an action errors.
+- **Passwords.** The tree masks password values but doesn't mark the fields,
+  so the snapshot also asks `DOM.querySelectorAll('input[type=password]')`
+  for their backend ids. Those controls get the kind `password`: the reader
+  masks typing, and values are never shown.
+- **The window is desktop-sized** (`--window-size=1280,1000`): at Chrome's
+  headless default of 800×600, sites such as Wikipedia hide their search box.
+
+The reader runs actions on a worker thread like page loads. The result
+replaces the current entry (keeping the scroll position) when the URL didn't
+change, and is pushed as a new entry when it did. MCP does the same with its
+history.
 
 A side effect: sites with good accessibility will look good in Vefr, and sites
 without it won't.
