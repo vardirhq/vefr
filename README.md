@@ -10,7 +10,8 @@ terminal shows things best.
 > **Status: early.** Vefr has a keyboard-driven reader (`vefr <url>`), a
 > converter that turns pages into Markdown (`vefr read <url>`), and an MCP
 > server for AI agents (`vefr mcp`). Pages are fetched without JavaScript by
-> default; `--js` renders them in headless Chrome. See the
+> default; `--js` renders them in headless Chrome, and `--ax` shows a page as
+the browser's accessibility tree, form controls included. See the
 > [roadmap](docs/ROADMAP.md).
 
 ## Install
@@ -55,6 +56,7 @@ vefr                                  # start empty; press `o` to open a URL
 | `B`                         | Bookmark this page, or remove its bookmark (★ in the title bar) |
 | `gh` / `gb`                 | Open history / bookmarks                           |
 | `J`                         | Reload the page with JavaScript on or off (headless Chrome) |
+| `A`                         | Accessibility view on or off: the whole page with buttons, fields and checkboxes |
 | `r`                         | Switch between reader view and full page (no refetch) |
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
@@ -110,6 +112,7 @@ curl -s https://example.com | vefr read - --base https://example.com
 | `--styled`        | Print styled terminal output even when piped (for example into `less -R`).       |
 | `--full`          | Skip article extraction and convert the whole page.                              |
 | `--js`            | Render the page in headless Chrome/Chromium first, so JavaScript runs.           |
+| `--ax`            | Show the whole page from the browser's accessibility tree, with form controls. Implies `--js`. |
 | `-w, --width <N>` | Wrap styled output at `N` columns. Defaults to terminal width, capped at 100.    |
 | `--base <URL>`    | Base URL for resolving relative links when reading a file or stdin.              |
 
@@ -141,7 +144,7 @@ on stdin/stdout and gives an agent a small text browser:
 
 | Tool     | What it does                                                                 |
 | -------- | ---------------------------------------------------------------------------- |
-| `open`    | Open a URL (`mode`: `reader`, the default, or `full`; `js: true` to run JavaScript) and return it as Markdown |
+| `open`    | Open a URL (`mode`: `reader`, the default, `full`, or `ax`; `js: true` to run JavaScript) and return it as Markdown |
 | `follow`  | Open link `[n]` from the current page                                       |
 | `section` | Read section `n` from a long page's outline                                 |
 | `more`    | Next part of the page (parts are at most ~20,000 characters, links included) |
@@ -213,7 +216,41 @@ Vefr uses `$VEFR_CHROME` if set, otherwise the first of `chromium`,
 `chromium-browser`, `google-chrome`, `google-chrome-stable`, `chrome` or
 `microsoft-edge` on your `PATH` (and Chrome's usual location on macOS). The
 browser starts on first use with a temporary profile and is shut down when
-Vefr exits.
+Vefr exits, including on Ctrl-C, `kill`, or a closed terminal.
+
+### The accessibility view
+
+Browsers keep a second description of every page for screen readers: the
+accessibility tree. It lists what each thing *is* (heading, link, button, text
+field, checkbox) with its name and state, and leaves out what's hidden.
+`--ax` (or `A` in the reader, or `mode: "ax"` over MCP) renders the page from
+that tree, with JavaScript, so form controls show up as widgets:
+
+```text
+$ vefr read --ax github.com/login
+# Sign in to GitHub · GitHub
+
+⟦Username or email address⟧
+
+⟦Password⟧ Forgot password?
+
+⟨Sign in⟩
+```
+
+| Control                     | Shown as                         |
+| --------------------------- | -------------------------------- |
+| Button, tab, menu item      | `⟨Sign in⟩`                      |
+| Text or search field        | `⟦Name: Bob⟧` (label: value)     |
+| Drop-down                   | `⟦Country: Norway ▾⟧`            |
+| Checkbox, switch            | `☑ Remember me` / `☐ Remember me` |
+| Radio button                | `◉ Small` / `○ Large`            |
+
+In the reader, controls are highlighted and get hints like links (`f`). Over
+MCP they're numbered like links and listed by kind (`[5]: (button)`).
+Clicking, typing and submitting come next (see the [roadmap](docs/ROADMAP.md));
+for now, picking a control says what it is. The view always shows the whole
+page, so `r` doesn't apply; reader mode is still the better choice for
+articles. The title bar shows `[AX]`.
 
 ### History and bookmarks from the shell
 

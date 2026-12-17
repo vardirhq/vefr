@@ -32,8 +32,8 @@ Each stage should be useful by itself.
 ## 0.3: the heavy path (headless Chromium over CDP)
 
 - [x] Launch and manage headless Chromium (`--js`, `J`, MCP `js=true`)
-- [ ] Render the accessibility tree as widgets (see [ARCHITECTURE.md](ARCHITECTURE.md))
-- [ ] Forms: focus, typing, submitting
+- [x] Render the accessibility tree as widgets (`--ax`, `A`, MCP `mode: "ax"`; see [ARCHITECTURE.md](ARCHITECTURE.md))
+- [ ] Forms: focus, typing, submitting (keep the page open, act on controls by their backend node ID)
 - [ ] Cookies and persistent sessions (stay logged in)
 - [x] Detect when a page needs JavaScript and suggest the heavy path
 

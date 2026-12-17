@@ -30,14 +30,18 @@ const SETTLE: Duration = Duration::from_millis(400);
 const SETTLE_MAX: Duration = Duration::from_secs(5);
 
 static BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
+/// The browser process, kept apart from [`BROWSER`] so a signal handler can
+/// kill it without waiting for a page that's loading.
+static CHILD: Mutex<Option<(Child, PathBuf)>> = Mutex::new(None);
 
-/// Load `url` in headless Chromium and return the HTML after scripts ran.
-pub fn render(url: &str) -> Result<Document> {
+/// Load `url` in headless Chromium and return the HTML after scripts ran,
+/// plus the accessibility tree when `ax` is set.
+pub fn render(url: &str, ax: bool) -> Result<Document> {
     let mut slot = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
         *slot = Some(Browser::launch()?);
     }
-    let result = slot.as_mut().unwrap().render(url);
+    let result = slot.as_mut().unwrap().render(url, ax);
     if result.is_err() {
         // The browser may have died; start a fresh one next time.
         *slot = None;
@@ -79,19 +83,43 @@ pub fn find_binary() -> Option<PathBuf> {
 }
 
 struct Browser {
-    child: Child,
     ws: WebSocket<TcpStream>,
     next_id: u64,
-    profile: PathBuf,
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
         let _ = self.ws.close(None);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        kill_child();
     }
+}
+
+/// Stop the browser process and remove its temporary profile.
+fn kill_child() {
+    let mut slot = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((mut child, profile)) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Helper processes can still be writing to the profile for a moment.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// On Ctrl-C, `kill`, or the terminal closing, stop the browser before
+/// exiting, so no Chrome is left running.
+fn handle_signals() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = ctrlc::set_handler(|| {
+            kill_child();
+            std::process::exit(130);
+        });
+    });
 }
 
 impl Browser {
@@ -120,6 +148,7 @@ impl Browser {
             // Chrome refuses to start its sandbox as root (containers, CI).
             cmd.arg("--no-sandbox");
         }
+        handle_signals();
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
@@ -137,10 +166,11 @@ impl Browser {
                 // Keep draining so the browser never blocks on a full pipe.
             }
         });
+        *CHILD.lock().unwrap_or_else(|e| e.into_inner()) = Some((child, profile));
         let ws_url = match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(url) => url,
             Err(_) => {
-                let _ = child.kill();
+                kill_child();
                 bail!(
                     "{} didn't start (no DevTools URL within 15 s)",
                     binary.display()
@@ -154,30 +184,35 @@ impl Browser {
             .next()
             .context("bad DevTools URL")?
             .to_owned();
-        let stream = TcpStream::connect(&addr).with_context(|| format!("connecting to {addr}"))?;
-        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
-        let (ws, _) = tungstenite::client(ws_url.as_str(), stream)
-            .map_err(|e| anyhow!("DevTools handshake failed: {e}"))?;
-        Ok(Browser {
-            child,
-            ws,
-            next_id: 1,
-            profile,
-        })
+        let connect = || -> Result<_> {
+            let stream =
+                TcpStream::connect(&addr).with_context(|| format!("connecting to {addr}"))?;
+            stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+            let (ws, _) = tungstenite::client(ws_url.as_str(), stream)
+                .map_err(|e| anyhow!("DevTools handshake failed: {e}"))?;
+            Ok(ws)
+        };
+        match connect() {
+            Ok(ws) => Ok(Browser { ws, next_id: 1 }),
+            Err(e) => {
+                kill_child();
+                Err(e)
+            }
+        }
     }
 
-    fn render(&mut self, url: &str) -> Result<Document> {
+    fn render(&mut self, url: &str, ax: bool) -> Result<Document> {
         let target = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
         let target_id = target["targetId"]
             .as_str()
             .context("no targetId")?
             .to_owned();
-        let result = self.render_in(&target_id, url);
+        let result = self.render_in(&target_id, url, ax);
         let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target_id }));
         result
     }
 
-    fn render_in(&mut self, target_id: &str, url: &str) -> Result<Document> {
+    fn render_in(&mut self, target_id: &str, url: &str, ax: bool) -> Result<Document> {
         let attached = self.call(
             None,
             "Target.attachToTarget",
@@ -212,9 +247,16 @@ impl Browser {
 
         let html = self.eval(s, "document.documentElement.outerHTML")?;
         let final_url = self.eval(s, "location.href")?;
+        let ax = if ax {
+            let tree = self.call(s, "Accessibility.getFullAXTree", json!({}))?;
+            Some(crate::ax::Tree::from_cdp(&tree)?)
+        } else {
+            None
+        };
         Ok(Document {
             html: html.as_str().unwrap_or_default().to_owned(),
             url: Some(final_url.as_str().unwrap_or(url).to_owned()),
+            ax,
         })
     }
 
@@ -333,9 +375,11 @@ mod tests {
                     </script></body></html>";
         let path = std::env::temp_dir().join(format!("vefr-js-{}.html", std::process::id()));
         std::fs::write(&path, html).unwrap();
-        let doc = render(&format!("file://{}", path.display())).unwrap();
+        let doc = render(&format!("file://{}", path.display()), true).unwrap();
         shutdown();
         let _ = std::fs::remove_file(&path);
         assert!(doc.html.contains("built by script"), "{}", doc.html);
+        let page = doc.ax.unwrap().page(None);
+        assert!(page.body.contains("built by script"), "{}", page.body);
     }
 }

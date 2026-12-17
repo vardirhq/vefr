@@ -46,6 +46,7 @@ Press `o` to open a URL, or start with `vefr <url>`.
 - `B`: bookmark this page (or remove the bookmark)
 - `gh`: [history](vefr:history) · `gb`: [bookmarks](vefr:bookmarks)
 - `J`: reload the page with JavaScript (headless Chrome) on or off
+- `A`: accessibility view on or off: the whole page as the browser's accessibility tree, with buttons ⟨…⟩, fields ⟦…⟧ and checkboxes ☐
 - `r`: toggle reader view and full page · `R`: reload · `Esc`: cancel loading
 - `q`: quit
 ";
@@ -56,6 +57,8 @@ struct Entry {
     full: bool,
     /// Rendered with headless Chromium, so JavaScript ran.
     js: bool,
+    /// Shown from the browser's accessibility tree (`doc.ax` is set).
+    ax: bool,
     scroll: usize,
     title: String,
     markdown: String,
@@ -66,6 +69,7 @@ struct Entry {
 impl Entry {
     fn new(doc: Document, full: bool, js: bool) -> Result<Self> {
         let mut entry = Entry {
+            ax: doc.ax.is_some(),
             doc,
             full,
             js,
@@ -81,11 +85,12 @@ impl Entry {
     fn internal(name: &str, title: &str, markdown: String) -> Self {
         Entry {
             doc: Document {
-                html: String::new(),
                 url: Some(name.to_owned()),
+                ..Document::default()
             },
             full: false,
             js: false,
+            ax: false,
             scroll: 0,
             title: title.to_owned(),
             markdown,
@@ -94,7 +99,7 @@ impl Entry {
     }
 
     fn render(&mut self) -> Result<()> {
-        let page = reader::extract(&self.doc.html, self.doc.url.as_deref(), !self.full)?;
+        let page = reader::page(&self.doc, !self.full)?;
         self.title = page.title.clone();
         self.markdown = render::to_markdown(&page);
         Ok(())
@@ -181,6 +186,8 @@ struct App {
     start_full: bool,
     /// Render with JavaScript by default (`--js`).
     start_js: bool,
+    /// Start in the accessibility view (`--ax`).
+    start_ax: bool,
     quit: bool,
     /// History and bookmarks; `None` if the database couldn't be opened.
     store: Option<Store>,
@@ -193,7 +200,7 @@ struct App {
     tab_bar_row: Option<u16>,
 }
 
-pub fn run(targets: Vec<String>, full: bool, js: bool) -> Result<()> {
+pub fn run(targets: Vec<String>, full: bool, js: bool, ax: bool) -> Result<()> {
     let mut terminal = ratatui::init();
     // Mouse capture gives wheel scrolling and clickable links. Most terminals
     // still allow text selection with Shift (Option on macOS) held down.
@@ -207,6 +214,7 @@ pub fn run(targets: Vec<String>, full: bool, js: bool) -> Result<()> {
     };
     let mut app = App::new(store, full);
     app.start_js = js;
+    app.start_ax = ax;
     if let Some(msg) = store_error {
         app.status = msg;
     }
@@ -241,6 +249,7 @@ impl App {
             text_area: Rect::default(),
             start_full: full,
             start_js: false,
+            start_ax: false,
             quit: false,
             store,
             tabs: vec![TabState::default()],
@@ -429,20 +438,24 @@ impl App {
         self.start_load_js(target, replace, None);
     }
 
-    /// Start a load; `js` overrides whether to render with JavaScript (by
-    /// default the current page's setting carries over).
-    fn start_load_js(&mut self, target: String, replace: bool, js: Option<bool>) {
+    /// Start a load; `engine` overrides `(js, ax)`: whether to render with
+    /// JavaScript and whether to show the accessibility view. By default the
+    /// current page's settings carry over.
+    fn start_load_js(&mut self, target: String, replace: bool, engine: Option<(bool, bool)>) {
         let id = self.next_load_id;
         self.next_load_id += 1;
-        let (full, current_js) = self
+        let (full, current) = self
             .current()
             .filter(|e| !e.internal)
-            .map_or((self.start_full, self.start_js), |e| (e.full, e.js));
-        let js = js.unwrap_or(current_js);
+            .map_or((self.start_full, (self.start_js, self.start_ax)), |e| {
+                (e.full, (e.js, e.ax))
+            });
+        let (js, ax) = engine.unwrap_or(current);
+        let js = js || ax;
         let tx = self.tx.clone();
         let t = target.clone();
         std::thread::spawn(move || {
-            let entry = source::load_with(&t, js).and_then(|doc| Entry::new(doc, full, js));
+            let entry = source::load_with(&t, js, ax).and_then(|doc| Entry::new(doc, full, js));
             // The receiver is gone only if the app has quit.
             let _ = tx.send(LoadResult { id, entry });
         });
@@ -500,10 +513,14 @@ impl App {
             .is_ok_and(|e| !e.js && crate::chrome::looks_script_rendered(&e.doc.html, &e.markdown));
         match result.entry {
             Ok(mut entry) if loading.replace && !self.history.is_empty() => {
-                let js = entry.js;
-                entry.scroll = self.scroll;
+                let (js, ax) = (entry.js, entry.ax);
+                let same_view = self.current().is_some_and(|e| e.ax == ax);
+                entry.scroll = if same_view { self.scroll } else { 0 };
+                self.scroll = entry.scroll;
                 self.history[self.pos] = entry;
-                self.status = if js {
+                self.status = if ax {
+                    "Accessibility view: press f to pick a control or link, A to leave"
+                } else if js {
                     "Reloaded with JavaScript"
                 } else {
                     "Reloaded"
@@ -539,7 +556,33 @@ impl App {
             self.status = "Only web pages can be rendered with JavaScript".into();
             return;
         };
-        self.start_load_js(url, true, Some(js));
+        self.start_load_js(url, true, Some((js, false)));
+    }
+
+    /// Reload the current page in or out of the accessibility view (`A`).
+    fn toggle_ax(&mut self) {
+        let Some(entry) = self.current().filter(|e| !e.internal) else {
+            self.status = "Nothing to show".into();
+            return;
+        };
+        let (Some(url), ax) = (entry.doc.url.clone(), !entry.ax) else {
+            self.status = "Only web pages have an accessibility view".into();
+            return;
+        };
+        // Leaving the view keeps JavaScript on: the page likely needs it.
+        self.start_load_js(url, true, Some((true, ax)));
+    }
+
+    /// Say what a form control is; using controls comes with forms support.
+    fn control_status(&mut self, url: &str) -> bool {
+        let Some(c) = crate::ax::control(url) else {
+            return false;
+        };
+        self.status = format!(
+            "That's a {}; using form controls isn't supported yet",
+            crate::ax::describe(c.kind)
+        );
+        true
     }
 
     fn go(&mut self, back: bool) {
@@ -571,6 +614,11 @@ impl App {
         let Some(entry) = self.history.get_mut(self.pos).filter(|e| !e.internal) else {
             return;
         };
+        if entry.ax {
+            self.status =
+                "The accessibility view always shows the whole page; press A to leave it".into();
+            return;
+        }
         entry.full = !entry.full;
         match entry.render() {
             Ok(()) => {
@@ -650,6 +698,9 @@ impl App {
     }
 
     fn follow(&mut self, url: &str) {
+        if self.control_status(url) {
+            return;
+        }
         if let Some(fragment) = self.same_page_fragment(url) {
             self.jump_to_anchor(&fragment);
         } else if url.starts_with("http://")
@@ -807,6 +858,7 @@ impl App {
             KeyCode::Char('N') => self.find(false, false),
             KeyCode::Char('r') => self.toggle_full(),
             KeyCode::Char('J') => self.toggle_js(),
+            KeyCode::Char('A') => self.toggle_ax(),
             KeyCode::Char('R') => self.reload(),
             KeyCode::Char('?') => {
                 self.status =
@@ -895,6 +947,9 @@ impl App {
     }
 
     fn follow_in_new_tab(&mut self, url: &str) {
+        if self.control_status(url) {
+            return;
+        }
         if self.same_page_fragment(url).is_some() {
             self.follow(url);
         } else if url.starts_with("http://")
@@ -1007,7 +1062,9 @@ impl App {
         let (title, url) = match self.current() {
             Some(e) => {
                 let star = if self.is_bookmarked() { "★ " } else { "" };
-                let star = if e.js {
+                let star = if e.ax {
+                    format!("{star}[AX] ")
+                } else if e.js {
                     format!("{star}[JS] ")
                 } else {
                     star.to_owned()

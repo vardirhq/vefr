@@ -36,10 +36,12 @@ sections plus the opening text: read a section with `section`, search with `find
 with `more`. Pass urls=false to leave out the list of link URLs (following by number still \
 works). `back` returns to the previous page. \
 Reader mode (default) keeps the main article; use mode \"full\" for front pages, listings \
-and navigation. JavaScript is not run unless you pass js=true (needs Chrome or Chromium).";
+and navigation, or mode \"ax\" to see the page as the browser's accessibility tree, with \
+buttons, fields and other form controls. JavaScript is not run unless you pass js=true or \
+mode \"ax\" (both need Chrome or Chromium).";
 
-/// Loads a URL; the flag asks for JavaScript rendering.
-type Loader = fn(&str, bool) -> Result<Document>;
+/// Loads a URL; the flags ask for JavaScript rendering and the accessibility tree.
+type Loader = fn(&str, bool, bool) -> Result<Document>;
 
 /// One page in the agent's history.
 struct View {
@@ -55,6 +57,8 @@ struct View {
     urls: bool,
     /// Rendered with JavaScript; `follow` keeps this unless told otherwise.
     js: bool,
+    /// The accessibility view (`mode: "ax"`); `follow` keeps this too.
+    ax: bool,
     /// Looks like an app shell that needs JavaScript (shown as a note).
     needs_js: bool,
 }
@@ -95,15 +99,15 @@ pub fn serve() -> Result<()> {
 }
 
 /// Agents may only browse the web: no local files, no stdin.
-fn load_web(target: &str, js: bool) -> Result<Document> {
+fn load_web(target: &str, js: bool, ax: bool) -> Result<Document> {
     let target = target.trim();
     if target.starts_with("http://") || target.starts_with("https://") {
-        return source::load_with(target, js);
+        return source::load_with(target, js, ax);
     }
     if target.contains("://") || target.starts_with(['.', '/', '~']) || target.contains(' ') {
         bail!("only http and https URLs can be opened");
     }
-    source::load_with(&format!("https://{target}"), js)
+    source::load_with(&format!("https://{target}"), js, ax)
 }
 
 impl Server {
@@ -158,7 +162,7 @@ impl Server {
                 let Some(url) = args.get("url").and_then(Value::as_str) else {
                     bail!("`url` is required");
                 };
-                self.open(url, Options::new(args, false))
+                self.open(url, Options::new(args, false, false))
             }
             "follow" => {
                 let Some(n) = args.get("link").and_then(Value::as_u64) else {
@@ -168,8 +172,14 @@ impl Server {
                 let Some(link) = view.links.iter().find(|l| l.id as u64 == n) else {
                     bail!("no link [{n}] on this page ({} links)", view.links.len());
                 };
+                if let Some(c) = crate::ax::control(&link.url) {
+                    bail!(
+                        "[{n}] is a {} on the page, not a link; using form controls isn't supported yet",
+                        crate::ax::describe(c.kind)
+                    );
+                }
                 let url = link.url.clone();
-                let opts = Options::new(args, view.js);
+                let opts = Options::new(args, view.js, view.ax);
                 self.open(&url, opts)
             }
             "back" => {
@@ -217,10 +227,11 @@ impl Server {
         if !url.starts_with("http") && url.starts_with(['#', '/', '.']) {
             bail!("`{url}` is relative; use `follow` with the link number");
         }
-        let doc = (self.loader)(url, opts.js)?;
-        let page = reader::extract(&doc.html, doc.url.as_deref(), !opts.full)?;
+        let doc = (self.loader)(url, opts.js, opts.ax)?;
+        let page = reader::page(&doc, !opts.full)?;
         let body = render::body(&page);
-        let needs_js = !opts.js && crate::chrome::looks_script_rendered(&doc.html, body);
+        let needs_js =
+            !opts.js && !opts.ax && crate::chrome::looks_script_rendered(&doc.html, body);
         let (body, links) = links::number(body);
 
         let mut text = String::new();
@@ -238,7 +249,8 @@ impl Server {
             offset: 0,
             sections: Vec::new(),
             urls: opts.urls,
-            js: opts.js,
+            js: opts.js || opts.ax,
+            ax: opts.ax,
             needs_js,
         });
         let view = self.history.last_mut().unwrap();
@@ -250,15 +262,19 @@ impl Server {
 /// Per-call options for `open` and `follow`.
 struct Options {
     full: bool,
+    ax: bool,
     urls: bool,
     js: bool,
 }
 
 impl Options {
-    /// Read options from tool arguments; `js` falls back to `default_js`.
-    fn new(args: &Value, default_js: bool) -> Self {
+    /// Read options from tool arguments; without `js` or `mode`, the
+    /// defaults apply (the current page's settings, for `follow`).
+    fn new(args: &Value, default_js: bool, default_ax: bool) -> Self {
+        let mode = args.get("mode").and_then(Value::as_str);
         Options {
-            full: args.get("mode").and_then(Value::as_str) == Some("full"),
+            full: mode == Some("full"),
+            ax: mode.map_or(default_ax, |m| m == "ax"),
             urls: args.get("urls").and_then(Value::as_bool).unwrap_or(true),
             js: args
                 .get("js")
@@ -376,7 +392,11 @@ fn header(view: &View) -> String {
     if !view.urls {
         out.push_str("Link URLs hidden (urls=false); `follow` works by number.\n");
     }
-    if view.js {
+    if view.ax {
+        out.push_str(
+            "Accessibility view: buttons ⟨…⟩, fields ⟦…⟧, checkboxes ☑/☐ and radio buttons ◉/○ are numbered like links. Using them isn't supported yet.\n",
+        );
+    } else if view.js {
         out.push_str("Rendered with JavaScript.\n");
     }
     if view.needs_js {
@@ -401,7 +421,10 @@ fn links_block(view: &View, text: &str) -> String {
         if out.is_empty() {
             out.push_str("\nLinks:\n");
         }
-        out.push_str(&format!("[{}]: {}\n", l.id, l.url));
+        match crate::ax::control(&l.url) {
+            Some(c) => out.push_str(&format!("[{}]: ({})\n", l.id, crate::ax::describe(c.kind))),
+            None => out.push_str(&format!("[{}]: {}\n", l.id, l.url)),
+        }
     }
     out
 }
@@ -526,8 +549,8 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 fn tools() -> Value {
     let mode = json!({
         "type": "string",
-        "enum": ["reader", "full"],
-        "description": "\"reader\" (default) extracts the main article; \"full\" converts the whole page (front pages, listings, navigation).",
+        "enum": ["reader", "full", "ax"],
+        "description": "\"reader\" (default) extracts the main article; \"full\" converts the whole page (front pages, listings, navigation); \"ax\" renders the whole page from the browser's accessibility tree with JavaScript, showing buttons, fields and other form controls (slower). `follow` stays in \"ax\" mode unless given another mode.",
     });
     let urls = json!({
         "type": "boolean",
@@ -601,7 +624,7 @@ fn tools() -> Value {
 mod tests {
     use super::*;
 
-    fn fake(url: &str, _js: bool) -> Result<Document> {
+    fn fake(url: &str, _js: bool, _ax: bool) -> Result<Document> {
         let html = match url {
             "https://a.example/" => format!(
                 "<html><head><title>Home</title></head><body><h1>Home</h1>\
@@ -616,6 +639,7 @@ mod tests {
         Ok(Document {
             html,
             url: Some(url.to_owned()),
+            ax: None,
         })
     }
 
@@ -695,7 +719,7 @@ mod tests {
         assert!(home.contains("# Home") && home.contains("characters 1–"));
     }
 
-    fn long_page(url: &str, _js: bool) -> Result<Document> {
+    fn long_page(url: &str, _js: bool, _ax: bool) -> Result<Document> {
         let mut body = String::from("<p>Intro text.</p>");
         for i in 1..=3 {
             body.push_str(&format!("<h2>Part {i}</h2>"));
@@ -710,6 +734,7 @@ mod tests {
         Ok(Document {
             html,
             url: Some(url.to_owned()),
+            ax: None,
         })
     }
 
@@ -784,7 +809,7 @@ mod tests {
         let mut s = Server::new(fake);
         assert!(call(&mut s, "more", json!({})).1);
         assert!(call(&mut s, "open", json!({"url": "https://missing.example/"})).1);
-        assert!(load_web("/etc/passwd", false).is_err());
-        assert!(load_web("file:///etc/passwd", true).is_err());
+        assert!(load_web("/etc/passwd", false, false).is_err());
+        assert!(load_web("file:///etc/passwd", true, true).is_err());
     }
 }

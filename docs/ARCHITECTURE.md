@@ -24,6 +24,8 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/store.rs`  | SQLite history and bookmarks (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
 | `src/links.rs`  | Numbered links: rewrites Markdown links as `[text][n]` (same URL, same number) using pulldown-cmark source offsets, and lists them. |
 | `src/mcp.rs`    | `vefr mcp`: newline-delimited JSON-RPC 2.0 over stdio (MCP). Tools `open`, `follow`, `more`, `find`, `back` over a per-session page history. |
+| `src/chrome.rs` | The heavy path: a small CDP client for headless Chrome (see [Two engines](#two-engines)). |
+| `src/ax.rs`     | The accessibility view: parses `Accessibility.getFullAXTree` and renders it as Markdown, with form controls as `vefr:control/<kind>/<id>` links. |
 | `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
 
 Design choices:
@@ -104,13 +106,15 @@ doesn't need one. So Vefr will keep two paths:
   for `load`, then wait until `innerText` stops changing (up to 5 s), take
   `outerHTML`, and close the target. The HTML then goes through the same
   extraction and tidying as the light path. `chrome::shutdown()` runs on
-  every exit path, so no browser processes are left behind.
+  every exit path, and a signal handler (`ctrlc`, with SIGTERM and SIGHUP)
+  kills the browser on Ctrl-C, `kill` or a closed terminal, so no browser
+  processes or profiles are left behind.
 - **Detection, not auto-switching.** When the light path returns almost no
   text from a page that has scripts (`looks_script_rendered`), Vefr says so
   instead of silently starting a browser: the user or agent decides whether
   it's worth the cost.
 
-## Planned: render the accessibility tree, not the DOM
+## The accessibility view: the tree, not the DOM
 
 Modern markup is mostly anonymous `<div>`s, so turning the DOM into terminal
 widgets means a lot of guesswork. Browsers already compute a semantic view of
@@ -119,22 +123,42 @@ roles (`button`, `link`, `textbox`, `heading`, `table`, `checkbox`), names and
 states. CDP exposes it through the `Accessibility` domain
 (`Accessibility.getFullAXTree`).
 
-The heavy path will render that tree directly as Ratatui widgets:
+With `--ax` (`A`, `mode: "ax"`), `src/chrome.rs` fetches that tree after the
+page settles, and `src/ax.rs` renders it. Rather than build a second renderer,
+it renders to **Markdown**, so the reader, styled output, `--json` and MCP all
+work unchanged:
 
-| AX role                      | Terminal widget                                  |
-| ---------------------------- | ------------------------------------------------ |
-| `heading`                    | Styled heading line                              |
-| `link`                       | Hint-labelled link (Vimium-style `f` to follow)  |
-| `button`                     | `[ Label ]`, activatable                          |
-| `textbox` / `searchbox`      | Inline input field                               |
-| `checkbox` / `radio`         | `[x]` / `(•)`                                    |
-| `table`, `row`, `cell`       | Ratatui `Table`                                  |
-| `list`, `listitem`           | Bulleted list                                    |
-| `img` with a name            | Alt text, or an inline image (Kitty/Sixel)       |
+| AX role                                  | Markdown                                         |
+| ---------------------------------------- | ------------------------------------------------ |
+| `heading` (with `level`)                 | `#` heading; links inside are kept               |
+| `paragraph`, `generic` and other containers | Paragraphs: runs of inline content between blocks |
+| `StaticText`, `LineBreak`                | Text (escaped), hard breaks                      |
+| `link` (with `url`)                      | `[name](url)`                                    |
+| `list` / `listitem` (`ListMarker`)       | `-` or `1.` items, nested by indent              |
+| `table`, `row`, `cell`, `columnheader`   | GFM table                                        |
+| `LayoutTable*`                           | Not a table: cells flow as text                  |
+| button, field, checkbox, radio, …        | A link to `vefr:control/<role>/<backendDOMNodeId>` whose text looks like a widget (`⟨Send⟩`, `⟦Name: Bob⟧`, `☑ Remember`) |
 
-Actions go back through CDP (`DOM.focus`, `Input.dispatchKeyEvent`, clicks on
-the node's backend ID), and a re-fetched tree updates the view as the page
-changes.
+Details that matter on real pages:
+
+- **Ignored nodes are transparent.** `<span>`, `<b>` and most wrappers are
+  `ignored` in the tree; their children are rendered in their place. Hidden
+  content (`display: none`, `aria-hidden`) has no unignored descendants, so
+  nothing leaks out.
+- **Preformatted text.** The tree collapses whitespace everywhere except
+  `<pre>`, so a run of text containing a newline becomes a fenced code block.
+- **No duplicate labels.** A visible label right before a control that has the
+  same name ("Password ⟦Password⟧") is dropped; inside `<label>`, the text is
+  skipped in favour of the control's name.
+- **Controls are links.** That gives them hints, mouse clicks and numbering
+  for free. The layout gives `vefr:control/` links their own style, the
+  reader and MCP intercept them before navigating, and plain Markdown output
+  unwraps them to text.
+
+Next, controls become usable: the page stays open in Chrome, and actions go
+back through CDP to the node's backend ID (`DOM.focus`,
+`Input.insertText`, a click at its box), then a re-fetched tree updates the
+view.
 
 A side effect: sites with good accessibility will look good in Vefr, and sites
 without it won't.

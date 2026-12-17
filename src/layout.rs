@@ -107,6 +107,8 @@ struct Builder {
 const LINK: Style = Style::new()
     .fg(Color::Cyan)
     .add_modifier(Modifier::UNDERLINED);
+/// Form controls in the accessibility view: highlighted, not underlined.
+const CONTROL: Style = Style::new().fg(Color::Black).bg(Color::Gray);
 const CODE: Style = Style::new().fg(Color::Yellow);
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
@@ -116,8 +118,9 @@ impl Builder {
             .styles
             .iter()
             .fold(Style::default(), |acc, s| acc.patch(*s));
-        if self.current_link.is_some() {
-            s = s.patch(LINK);
+        if let Some(id) = self.current_link {
+            let control = self.link_urls[id].starts_with(crate::ax::CONTROL_PREFIX);
+            s = s.patch(if control { CONTROL } else { LINK });
         }
         s
     }
