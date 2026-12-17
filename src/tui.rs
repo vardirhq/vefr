@@ -38,7 +38,8 @@ Press `o` to open a URL, or start with `vefr <url>`.
 
 - `j` / `k`, arrows: scroll · `d` / `u`: half page · `space` / `b`: full page
 - `gg` / `G`: top / bottom
-- `f`: show link hints, then type a hint to follow the link
+- `f`: show link hints, then type a hint to follow the link · `F`: same, in a new tab
+- `t`: new tab · `x`: close tab · `gt` / `gT` (or `Tab` / `Shift-Tab`): next / previous tab
 - `H` / `L` (or `Backspace`): back / forward
 - `o`: open a URL · `O`: edit the current URL
 - `/`: search · `n` / `N`: next / previous match
@@ -116,11 +117,27 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 /// How often to redraw while waiting for input (drives the spinner).
 const TICK: Duration = Duration::from_millis(80);
 
+/// The per-tab part of the reader's state. The active tab's state lives
+/// directly in [`App`]; the others wait here and are swapped in on switch.
+#[derive(Default)]
+struct TabState {
+    history: Vec<Entry>,
+    pos: usize,
+    scroll: usize,
+    layout: Layout,
+    layout_width: Option<usize>,
+    search: Option<String>,
+    loading: Option<Loading>,
+    pending_anchor: Option<String>,
+}
+
 enum Mode {
     Normal,
     Hints {
         labels: Vec<(String, usize)>,
         typed: String,
+        /// Open the chosen link in a new background tab (`F`).
+        new_tab: bool,
     },
     Prompt {
         kind: PromptKind,
@@ -160,23 +177,42 @@ struct App {
     quit: bool,
     /// History and bookmarks; `None` if the database couldn't be opened.
     store: Option<Store>,
+    /// All tabs. The slot at `active` is empty: that tab's state is in the
+    /// fields above.
+    tabs: Vec<TabState>,
+    active: usize,
+    /// Screen columns of each tab in the tab bar, and the bar's row, for clicks.
+    tab_hits: Vec<(u16, u16)>,
+    tab_bar_row: Option<u16>,
 }
 
-pub fn run(target: Option<String>, full: bool) -> Result<()> {
+pub fn run(targets: Vec<String>, full: bool) -> Result<()> {
     let mut terminal = ratatui::init();
     // Mouse capture gives wheel scrolling and clickable links. Most terminals
     // still allow text selection with Shift (Option on macOS) held down.
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
-    let result = App::new(target, full).run(&mut terminal);
+    let (store, store_error) = match Store::open() {
+        Ok(store) => (Some(store), None),
+        Err(err) => (
+            None,
+            Some(format!("History and bookmarks are off: {err:#}")),
+        ),
+    };
+    let mut app = App::new(store, full);
+    if let Some(msg) = store_error {
+        app.status = msg;
+    }
+    app.open_targets(targets);
+    let result = app.run(&mut terminal);
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
 
 impl App {
-    fn new(target: Option<String>, full: bool) -> Self {
+    fn new(store: Option<Store>, full: bool) -> Self {
         let (tx, rx) = channel();
-        let mut app = App {
+        App {
             history: Vec::new(),
             pos: 0,
             scroll: 0,
@@ -196,16 +232,23 @@ impl App {
             text_area: Rect::default(),
             start_full: full,
             quit: false,
-            store: None,
-        };
-        match Store::open() {
-            Ok(store) => app.store = Some(store),
-            Err(err) => app.status = format!("History and bookmarks are off: {err:#}"),
+            store,
+            tabs: vec![TabState::default()],
+            active: 0,
+            tab_hits: Vec::new(),
+            tab_bar_row: None,
         }
-        if let Some(target) = target {
-            app.start_load(target, false);
+    }
+
+    /// Open the first target here and the rest in background tabs.
+    fn open_targets(&mut self, targets: Vec<String>) {
+        let mut targets = targets.into_iter();
+        if let Some(first) = targets.next() {
+            self.navigate(first);
         }
-        app
+        for target in targets {
+            self.open_tab(Some(target), false);
+        }
     }
 
     fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -213,7 +256,7 @@ impl App {
             let area = terminal.size()?;
             self.relayout(text_width(area.width));
             if let Some(fragment) = self.pending_anchor.take() {
-                self.viewport = area.height.saturating_sub(2) as usize;
+                self.viewport = area.height.saturating_sub(self.chrome_rows()) as usize;
                 self.jump_to_anchor(&fragment);
             }
             terminal.draw(|f| self.draw(f))?;
@@ -407,8 +450,29 @@ impl App {
     }
 
     fn finish_load(&mut self, result: LoadResult) {
-        let Some(loading) = self.loading.take_if(|l| l.id == result.id) else {
-            return; // cancelled or superseded
+        if self.loading.as_ref().is_none_or(|l| l.id != result.id) {
+            // Maybe it belongs to a background tab: apply it there.
+            let owner = self
+                .tabs
+                .iter()
+                .position(|t| t.loading.as_ref().is_some_and(|l| l.id == result.id));
+            if let Some(tab) = owner {
+                let here = self.active;
+                let status = std::mem::take(&mut self.status);
+                self.switch_tab(tab);
+                self.finish_load(result);
+                let outcome = std::mem::take(&mut self.status);
+                self.switch_tab(here);
+                self.status = if outcome.starts_with("Error") {
+                    format!("Tab {}: {outcome}", tab + 1)
+                } else {
+                    status
+                };
+            }
+            return; // otherwise cancelled or superseded
+        }
+        let Some(loading) = self.loading.take() else {
+            return;
         };
         match result.entry {
             Ok(mut entry) if loading.replace && !self.history.is_empty() => {
@@ -507,8 +571,20 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Middle)) => {
                 self.mode = Mode::Normal;
+                if Some(m.row) == self.tab_bar_row {
+                    let hit = self
+                        .tab_hits
+                        .iter()
+                        .position(|&(a, b)| (a..b).contains(&m.column));
+                    match (hit, button) {
+                        (Some(i), MouseButton::Left) => self.switch_tab(i),
+                        (Some(i), _) => self.close_tab_at(i),
+                        _ => {}
+                    }
+                    return;
+                }
                 let area = self.text_area;
                 if !area.contains((m.column, m.row).into()) {
                     return;
@@ -516,7 +592,11 @@ impl App {
                 let line = self.scroll + (m.row - area.y) as usize;
                 let col = (m.column - area.x) as usize;
                 if let Some(url) = self.layout.link_at(line, col).map(str::to_owned) {
-                    self.follow(&url);
+                    if button == MouseButton::Middle {
+                        self.follow_in_new_tab(&url);
+                    } else {
+                        self.follow(&url);
+                    }
                 }
             }
             _ => {}
@@ -576,7 +656,12 @@ impl App {
         }
         match &mut self.mode {
             Mode::Normal => self.key_normal(key),
-            Mode::Hints { labels, typed } => {
+            Mode::Hints {
+                labels,
+                typed,
+                new_tab,
+            } => {
+                let new_tab = *new_tab;
                 let KeyCode::Char(c) = key.code else {
                     self.mode = Mode::Normal;
                     return;
@@ -591,7 +676,11 @@ impl App {
                     [(label, idx)] if label == typed => {
                         let url = self.layout.links[*idx].url.clone();
                         self.mode = Mode::Normal;
-                        self.follow(&url);
+                        if new_tab {
+                            self.follow_in_new_tab(&url);
+                        } else {
+                            self.follow(&url);
+                        }
                     }
                     _ => {}
                 }
@@ -631,6 +720,8 @@ impl App {
         match key.code {
             // Two-key `g` commands first, so `gb` isn't taken by `b`.
             KeyCode::Char('h') if was_g => self.navigate("vefr:history".into()),
+            KeyCode::Char('t') if was_g => self.cycle_tab(1),
+            KeyCode::Char('T') if was_g => self.cycle_tab(-1),
             KeyCode::Char('b') if was_g => self.navigate("vefr:bookmarks".into()),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => {
@@ -649,7 +740,12 @@ impl App {
             KeyCode::Char('g') => self.pending_g = true,
             KeyCode::Home => self.scroll = 0,
             KeyCode::Char('G') | KeyCode::End => self.scroll = self.max_scroll(),
-            KeyCode::Char('f') => self.start_hints(),
+            KeyCode::Char('f') => self.start_hints(false),
+            KeyCode::Char('F') => self.start_hints(true),
+            KeyCode::Char('t') => self.open_tab(None, true),
+            KeyCode::Char('x') => self.close_tab_at(self.active),
+            KeyCode::Tab => self.cycle_tab(1),
+            KeyCode::BackTab => self.cycle_tab(-1),
             KeyCode::Char('H') | KeyCode::Backspace | KeyCode::Left => self.go(true),
             KeyCode::Char('L') | KeyCode::Right => self.go(false),
             KeyCode::Char('o') => self.prompt(PromptKind::Open, String::new()),
@@ -667,7 +763,7 @@ impl App {
             KeyCode::Char('R') => self.reload(),
             KeyCode::Char('?') => {
                 self.status =
-                    "f links · o open · / search · H/L back/fwd · B bookmark · gh/gb history/bookmarks · q quit".into()
+                    "f/F links (F: new tab) · o open · t/x/gt tabs · / search · H/L back/fwd · B bookmark · gh/gb · q quit".into()
             }
             _ => {}
         }
@@ -677,7 +773,7 @@ impl App {
         self.mode = Mode::Prompt { kind, input };
     }
 
-    fn start_hints(&mut self) {
+    fn start_hints(&mut self, new_tab: bool) {
         let visible: Vec<usize> = (0..self.layout.links.len())
             .filter(|&i| {
                 let line = self.layout.links[i].line;
@@ -695,18 +791,167 @@ impl App {
         self.mode = Mode::Hints {
             labels,
             typed: String::new(),
+            new_tab,
         };
+    }
+
+    // ---- tabs --------------------------------------------------------------
+
+    /// Exchange the active tab's state (in `self`) with its slot in `tabs`.
+    fn swap_active(&mut self) {
+        let slot = &mut self.tabs[self.active];
+        std::mem::swap(&mut self.history, &mut slot.history);
+        std::mem::swap(&mut self.pos, &mut slot.pos);
+        std::mem::swap(&mut self.scroll, &mut slot.scroll);
+        std::mem::swap(&mut self.layout, &mut slot.layout);
+        std::mem::swap(&mut self.layout_width, &mut slot.layout_width);
+        std::mem::swap(&mut self.search, &mut slot.search);
+        std::mem::swap(&mut self.loading, &mut slot.loading);
+        std::mem::swap(&mut self.pending_anchor, &mut slot.pending_anchor);
+    }
+
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() {
+            return;
+        }
+        self.save_scroll();
+        self.swap_active();
+        self.active = i;
+        self.swap_active();
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 1 {
+            self.switch_tab((self.active as isize + step).rem_euclid(n) as usize);
+        }
+    }
+
+    /// Open a new tab after the others. With no target, it starts at the
+    /// open-URL prompt (and always gets focus).
+    fn open_tab(&mut self, target: Option<String>, focus: bool) {
+        let here = self.active;
+        self.tabs.push(TabState::default());
+        self.switch_tab(self.tabs.len() - 1);
+        match target {
+            Some(target) => self.navigate(target),
+            None => self.prompt(PromptKind::Open, String::new()),
+        }
+        if !focus && self.pending_load_or_page() {
+            self.switch_tab(here);
+        }
+    }
+
+    /// Whether the active tab has something to show or is loading it.
+    fn pending_load_or_page(&self) -> bool {
+        self.loading.is_some() || !self.history.is_empty()
+    }
+
+    fn follow_in_new_tab(&mut self, url: &str) {
+        if self.same_page_fragment(url).is_some() {
+            self.follow(url);
+        } else if url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("vefr:")
+        {
+            self.open_tab(Some(url.to_owned()), false);
+            self.status = format!("Opened in tab {}", self.tabs.len());
+        } else {
+            self.status = format!("Can't open {url}");
+        }
+    }
+
+    fn close_tab_at(&mut self, i: usize) {
+        if self.tabs.len() == 1 {
+            self.status = "This is the last tab; press q to quit".into();
+            return;
+        }
+        if i != self.active {
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+            return;
+        }
+        // Closing the active tab: drop its empty slot, bring in a neighbour,
+        // and clear the slot that now holds the closed tab's state.
+        self.tabs.remove(self.active);
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.swap_active();
+        self.tabs[self.active] = TabState::default();
+        self.mode = Mode::Normal;
+    }
+
+    /// Short label for tab `i` in the tab bar.
+    fn tab_label(&self, i: usize) -> String {
+        let (history, pos, loading) = if i == self.active {
+            (&self.history, self.pos, self.loading.is_some())
+        } else {
+            let t = &self.tabs[i];
+            (&t.history, t.pos, t.loading.is_some())
+        };
+        let title = history
+            .get(pos)
+            .map(|e| e.title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(if loading { "Loading…" } else { "New tab" });
+        let mut label: String = title.chars().take(22).collect();
+        if title.chars().count() > 22 {
+            label.push('…');
+        }
+        let spin = if loading && !history.is_empty() {
+            " ⋯"
+        } else {
+            ""
+        };
+        format!(" {} {label}{spin} ", i + 1)
+    }
+
+    /// Rows used by bars: title and status, plus the tab bar with 2+ tabs.
+    fn chrome_rows(&self) -> u16 {
+        2 + u16::from(self.tabs.len() > 1)
     }
 
     // ---- drawing -----------------------------------------------------------
 
     fn draw(&mut self, f: &mut ratatui::Frame) {
-        let [top, body, bottom] = Split::vertical([
+        let tab_rows = self.chrome_rows() - 2;
+        let [tab_bar, top, body, bottom] = Split::vertical([
+            Constraint::Length(tab_rows),
             Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length(1),
         ])
         .areas(f.area());
+
+        // Tab bar, only with more than one tab.
+        self.tab_hits.clear();
+        self.tab_bar_row = (tab_rows > 0).then_some(tab_bar.y);
+        if tab_rows > 0 {
+            let mut spans = Vec::new();
+            let mut x = tab_bar.x;
+            for i in 0..self.tabs.len() {
+                let label = self.tab_label(i);
+                let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+                if x + w > tab_bar.right() {
+                    spans.push(Span::raw(" …"));
+                    break;
+                }
+                let style = if i == self.active {
+                    Style::new()
+                        .bg(Color::Cyan)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::Gray)
+                };
+                self.tab_hits.push((x, x + w));
+                spans.push(Span::styled(label, style));
+                spans.push(Span::raw("│"));
+                x += w + 1;
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), tab_bar);
+        }
         self.viewport = body.height as usize;
         self.scroll = self.scroll.min(self.max_scroll());
 
@@ -749,7 +994,7 @@ impl App {
         f.render_widget(Paragraph::new(visible), text_area);
 
         // Hint labels drawn over their links.
-        if let Mode::Hints { labels, typed } = &self.mode {
+        if let Mode::Hints { labels, typed, .. } = &self.mode {
             let style = Style::new()
                 .bg(Color::Yellow)
                 .fg(Color::Black)
@@ -781,7 +1026,10 @@ impl App {
                 ),
                 None => ("NORMAL", self.status.clone()),
             },
-            Mode::Hints { typed, .. } => ("FOLLOW", format!("type a hint {typed}")),
+            Mode::Hints { typed, new_tab, .. } => (
+                if *new_tab { "NEW TAB" } else { "FOLLOW" },
+                format!("type a hint {typed}"),
+            ),
             Mode::Prompt {
                 kind: PromptKind::Open,
                 input,
@@ -901,6 +1149,63 @@ pub fn hint_labels(n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page(app: &mut App, title: &str) {
+        let md = format!("# {title}\n\nText of {title}.\n");
+        app.push_entry(Entry::internal(&format!("vefr:{title}"), title, md));
+    }
+
+    fn title(app: &App) -> &str {
+        app.current().map_or("", |e| e.title.as_str())
+    }
+
+    #[test]
+    fn tabs_open_switch_and_keep_their_state() {
+        let mut app = App::new(None, false);
+        page(&mut app, "A");
+        app.scroll = 7;
+        app.open_tab(None, true);
+        assert!(
+            matches!(app.mode, Mode::Prompt { .. }),
+            "new tab starts at the URL prompt"
+        );
+        app.mode = Mode::Normal;
+        page(&mut app, "B");
+        app.open_tab(None, true);
+        app.mode = Mode::Normal;
+        page(&mut app, "C");
+        assert_eq!((app.tabs.len(), app.active, title(&app)), (3, 2, "C"));
+
+        app.cycle_tab(1);
+        assert_eq!((app.active, title(&app), app.scroll), (0, "A", 7));
+        app.cycle_tab(-1);
+        assert_eq!((app.active, title(&app)), (2, "C"));
+        assert_eq!(app.tab_label(0), " 1 A ");
+        assert_eq!(app.chrome_rows(), 3);
+    }
+
+    #[test]
+    fn closing_tabs() {
+        let mut app = App::new(None, false);
+        page(&mut app, "A");
+        for t in ["B", "C"] {
+            app.open_tab(None, true);
+            app.mode = Mode::Normal;
+            page(&mut app, t);
+        }
+        app.switch_tab(1);
+        app.close_tab_at(1); // the active tab: its right-hand neighbour takes over
+        assert_eq!((app.tabs.len(), app.active, title(&app)), (2, 1, "C"));
+        assert_eq!(app.tab_label(0), " 1 A ");
+
+        app.close_tab_at(0); // a background tab to the left
+        assert_eq!((app.tabs.len(), app.active, title(&app)), (1, 0, "C"));
+        assert_eq!(app.chrome_rows(), 2);
+
+        app.close_tab_at(0); // the last one stays
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.status.contains("last tab"));
+    }
 
     #[test]
     fn highlight_splits_matching_spans() {
