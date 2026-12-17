@@ -1,5 +1,6 @@
 //! vefr — the web, without the window.
 
+mod chrome;
 mod layout;
 mod links;
 mod mcp;
@@ -38,6 +39,10 @@ struct BrowseArgs {
     /// Start in full-page view instead of reader view.
     #[arg(long)]
     full: bool,
+
+    /// Render pages with headless Chrome/Chromium so JavaScript runs.
+    #[arg(long)]
+    js: bool,
 }
 
 #[derive(Subcommand)]
@@ -85,6 +90,11 @@ struct ReadArgs {
     #[arg(long)]
     full: bool,
 
+    /// Render the page with headless Chrome/Chromium so JavaScript runs.
+    /// Uses $VEFR_CHROME, or chromium / google-chrome on PATH.
+    #[arg(long)]
+    js: bool,
+
     /// Wrap styled output at this many columns (default: terminal width, max 100).
     #[arg(short, long)]
     width: Option<usize>,
@@ -111,8 +121,16 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Some(Command::Read(args)) => read(args),
-        Some(Command::Mcp) => mcp::serve(),
+        Some(Command::Read(args)) => {
+            let result = read(args);
+            chrome::shutdown();
+            result
+        }
+        Some(Command::Mcp) => {
+            let result = mcp::serve();
+            chrome::shutdown();
+            result
+        }
         Some(Command::History { limit, clear }) => {
             let store = store::Store::open()?;
             if clear {
@@ -153,32 +171,41 @@ fn browse(args: BrowseArgs) -> Result<()> {
                 "no URL given (stdout is not a terminal, so there is no interactive mode)"
             );
         }
-        for (i, target) in args.targets.into_iter().enumerate() {
-            if i > 0 {
-                writeln!(std::io::stdout(), "\n---\n")?;
-            }
-            read(ReadArgs {
-                target,
-                markdown: true,
-                styled: false,
-                json: false,
-                full: args.full,
-                width: None,
-                base: None,
-            })?;
-        }
-        return Ok(());
+        let result = args
+            .targets
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(i, target)| {
+                if i > 0 {
+                    writeln!(std::io::stdout(), "\n---\n")?;
+                }
+                read(ReadArgs {
+                    target,
+                    markdown: true,
+                    styled: false,
+                    json: false,
+                    full: args.full,
+                    js: args.js,
+                    width: None,
+                    base: None,
+                })
+            });
+        chrome::shutdown();
+        return result;
     }
     if args.targets.iter().any(|t| t == "-") {
         anyhow::bail!("reading stdin isn't supported in interactive mode; use `vefr read -`");
     }
-    tui::run(args.targets, args.full)
+    tui::run(args.targets, args.full, args.js)
 }
 
 fn read(args: ReadArgs) -> Result<()> {
-    let doc = source::load(&args.target)?;
+    let doc = source::load_with(&args.target, args.js)?;
     let base = args.base.as_deref().or(doc.url.as_deref());
     let page = reader::extract(&doc.html, base, !args.full)?;
+    if !args.js && chrome::looks_script_rendered(&doc.html, &page.body) {
+        eprintln!("vefr: this page seems to be built by JavaScript; try --js");
+    }
     if args.json {
         let body = render::body(&page);
         let json = serde_json::json!({

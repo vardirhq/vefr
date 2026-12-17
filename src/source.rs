@@ -13,6 +13,30 @@ pub struct Document {
 
 const USER_AGENT: &str = concat!("vefr/", env!("CARGO_PKG_VERSION"));
 
+/// Load `target`, rendering it in headless Chromium first when `js` is set.
+pub fn load_with(target: &str, js: bool) -> Result<Document> {
+    if !js {
+        return load(target);
+    }
+    if target == "-" {
+        bail!("--js can't read stdin; give a URL or a file");
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return crate::chrome::render(target);
+    }
+    let path = std::path::Path::new(target);
+    if path.exists() {
+        let abs = std::fs::canonicalize(path).with_context(|| format!("reading {target}"))?;
+        let mut doc = crate::chrome::render(&format!("file://{}", abs.display()))?;
+        doc.url = None; // relative links resolve as for any local file
+        return Ok(doc);
+    }
+    if target.contains('.') && !target.contains(char::is_whitespace) {
+        return crate::chrome::render(&format!("https://{target}"));
+    }
+    bail!("`{target}` is not a URL or an existing file")
+}
+
 pub fn load(target: &str) -> Result<Document> {
     if target == "-" {
         let mut html = String::new();

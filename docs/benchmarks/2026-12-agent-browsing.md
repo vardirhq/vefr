@@ -95,6 +95,23 @@ Round 1 found three problems in Vefr, fixed before round 2:
    references. The new `urls=false` option leaves out the URL list
    (`follow` still works by number), taking #3 from 11.9k to 4.9k.
 
+## Follow-up: JavaScript (roadmap 0.3)
+
+Question 6 failed for both tools because crates.io builds its pages with
+JavaScript. After `js=true` was added to `vefr mcp`, an agent answers it like
+this:
+
+| Call | Result | Chars |
+| --- | --- | --- |
+| `open` crates.io/crates/ratatui | Empty shell, plus a note: "looks like it's built by JavaScript … open it again with js=true" | 178 |
+| `open` with `mode: full`, `js: true` | Rendered page as an outline (10.8k characters) | 2,067 |
+| `find` "downloads all time" | `84,269,677 Downloads all time` | 105 |
+| `find` ".crate" | `ratatui-0.30.2.crate` | 252 |
+
+Correct (0.30.2, 84,269,677, matching the crates.io API) in 4 calls, 2,602
+characters and 1.9 s, which includes starting headless Chrome. With that, Vefr
+answers 6/6 and the usual web-fetch tool 5/6.
+
 ## Caveats
 
 - **Six questions.** This is an indication, not a statistically meaningful

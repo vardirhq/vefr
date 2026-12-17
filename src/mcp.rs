@@ -36,9 +36,10 @@ sections plus the opening text: read a section with `section`, search with `find
 with `more`. Pass urls=false to leave out the list of link URLs (following by number still \
 works). `back` returns to the previous page. \
 Reader mode (default) keeps the main article; use mode \"full\" for front pages, listings \
-and navigation. JavaScript is not run.";
+and navigation. JavaScript is not run unless you pass js=true (needs Chrome or Chromium).";
 
-type Loader = fn(&str) -> Result<Document>;
+/// Loads a URL; the flag asks for JavaScript rendering.
+type Loader = fn(&str, bool) -> Result<Document>;
 
 /// One page in the agent's history.
 struct View {
@@ -52,6 +53,10 @@ struct View {
     sections: Vec<Section>,
     /// List link URLs after each part (`urls` argument).
     urls: bool,
+    /// Rendered with JavaScript; `follow` keeps this unless told otherwise.
+    js: bool,
+    /// Looks like an app shell that needs JavaScript (shown as a note).
+    needs_js: bool,
 }
 
 /// A heading and the text up to the next heading of the same or higher level.
@@ -90,15 +95,15 @@ pub fn serve() -> Result<()> {
 }
 
 /// Agents may only browse the web: no local files, no stdin.
-fn load_web(target: &str) -> Result<Document> {
+fn load_web(target: &str, js: bool) -> Result<Document> {
     let target = target.trim();
     if target.starts_with("http://") || target.starts_with("https://") {
-        return source::load(target);
+        return source::load_with(target, js);
     }
     if target.contains("://") || target.starts_with(['.', '/', '~']) || target.contains(' ') {
         bail!("only http and https URLs can be opened");
     }
-    source::load(&format!("https://{target}"))
+    source::load_with(&format!("https://{target}"), js)
 }
 
 impl Server {
@@ -153,7 +158,7 @@ impl Server {
                 let Some(url) = args.get("url").and_then(Value::as_str) else {
                     bail!("`url` is required");
                 };
-                self.open(url, Options::from(args))
+                self.open(url, Options::new(args, false))
             }
             "follow" => {
                 let Some(n) = args.get("link").and_then(Value::as_u64) else {
@@ -164,7 +169,8 @@ impl Server {
                     bail!("no link [{n}] on this page ({} links)", view.links.len());
                 };
                 let url = link.url.clone();
-                self.open(&url, Options::from(args))
+                let opts = Options::new(args, view.js);
+                self.open(&url, opts)
             }
             "back" => {
                 if self.history.len() < 2 {
@@ -211,9 +217,10 @@ impl Server {
         if !url.starts_with("http") && url.starts_with(['#', '/', '.']) {
             bail!("`{url}` is relative; use `follow` with the link number");
         }
-        let doc = (self.loader)(url)?;
+        let doc = (self.loader)(url, opts.js)?;
         let page = reader::extract(&doc.html, doc.url.as_deref(), !opts.full)?;
         let body = render::body(&page);
+        let needs_js = !opts.js && crate::chrome::looks_script_rendered(&doc.html, body);
         let (body, links) = links::number(body);
 
         let mut text = String::new();
@@ -231,6 +238,8 @@ impl Server {
             offset: 0,
             sections: Vec::new(),
             urls: opts.urls,
+            js: opts.js,
+            needs_js,
         });
         let view = self.history.last_mut().unwrap();
         view.sections = sections(&view.text);
@@ -242,13 +251,19 @@ impl Server {
 struct Options {
     full: bool,
     urls: bool,
+    js: bool,
 }
 
-impl From<&Value> for Options {
-    fn from(args: &Value) -> Self {
+impl Options {
+    /// Read options from tool arguments; `js` falls back to `default_js`.
+    fn new(args: &Value, default_js: bool) -> Self {
         Options {
             full: args.get("mode").and_then(Value::as_str) == Some("full"),
             urls: args.get("urls").and_then(Value::as_bool).unwrap_or(true),
+            js: args
+                .get("js")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_js),
         }
     }
 }
@@ -360,6 +375,14 @@ fn header(view: &View) -> String {
     let mut out = format!("# {}\nURL: {}\n", view.title.trim(), view.url);
     if !view.urls {
         out.push_str("Link URLs hidden (urls=false); `follow` works by number.\n");
+    }
+    if view.js {
+        out.push_str("Rendered with JavaScript.\n");
+    }
+    if view.needs_js {
+        out.push_str(
+            "Note: this page looks like it's built by JavaScript and may be empty here. Open it again with js=true.\n",
+        );
     }
     out
 }
@@ -510,6 +533,10 @@ fn tools() -> Value {
         "type": "boolean",
         "description": "List link URLs after the text (default true). false saves tokens on link-heavy pages; `follow` still works by number.",
     });
+    let js = json!({
+        "type": "boolean",
+        "description": "Render with headless Chrome so JavaScript runs (slower). Use when a page comes back empty or says it needs JavaScript. `follow` keeps the current page's setting by default.",
+    });
     json!([
         {
             "name": "open",
@@ -520,6 +547,7 @@ fn tools() -> Value {
                     "url": { "type": "string", "description": "http(s) URL or bare host such as example.com" },
                     "mode": mode,
                     "urls": urls,
+                    "js": js,
                 },
                 "required": ["url"],
             },
@@ -533,6 +561,7 @@ fn tools() -> Value {
                     "link": { "type": "integer", "description": "The link number n from [text][n]" },
                     "mode": mode,
                     "urls": urls,
+                    "js": js,
                 },
                 "required": ["link"],
             },
@@ -572,7 +601,7 @@ fn tools() -> Value {
 mod tests {
     use super::*;
 
-    fn fake(url: &str) -> Result<Document> {
+    fn fake(url: &str, _js: bool) -> Result<Document> {
         let html = match url {
             "https://a.example/" => format!(
                 "<html><head><title>Home</title></head><body><h1>Home</h1>\
@@ -666,7 +695,7 @@ mod tests {
         assert!(home.contains("# Home") && home.contains("characters 1–"));
     }
 
-    fn long_page(url: &str) -> Result<Document> {
+    fn long_page(url: &str, _js: bool) -> Result<Document> {
         let mut body = String::from("<p>Intro text.</p>");
         for i in 1..=3 {
             body.push_str(&format!("<h2>Part {i}</h2>"));
@@ -755,7 +784,7 @@ mod tests {
         let mut s = Server::new(fake);
         assert!(call(&mut s, "more", json!({})).1);
         assert!(call(&mut s, "open", json!({"url": "https://missing.example/"})).1);
-        assert!(load_web("/etc/passwd").is_err());
-        assert!(load_web("file:///etc/passwd").is_err());
+        assert!(load_web("/etc/passwd", false).is_err());
+        assert!(load_web("file:///etc/passwd", true).is_err());
     }
 }
