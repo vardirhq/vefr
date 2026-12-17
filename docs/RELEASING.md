@@ -24,11 +24,17 @@ pre-release on GitHub if it is one. Saving a draft doesn't start anything:
 only publishing does.
 
 To build the files again for an existing release (a failed build, say), run
-the workflow by hand (Actions → Release → Run workflow) with the tag, or:
+the workflow by hand (Actions → Release → Run workflow) on the tag, or on any
+branch with the tag as input:
 
 ```sh
-gh workflow run release.yml -f tag=vX.Y.Z
+gh workflow run release.yml --ref vX.Y.Z      # on the tag
+gh workflow run release.yml -f tag=vX.Y.Z     # or with the tag as input
 ```
+
+Apps that start workflows without inputs (such as Varde) work the same way:
+pick the tag as the branch. A re-run replaces the release's files and skips
+crates.io if that version is already there.
 
 ## What the workflow does
 
