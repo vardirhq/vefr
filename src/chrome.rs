@@ -13,6 +13,12 @@
 //! their form controls can be used: [`act`] clicks, types or selects on an
 //! element by its backend DOM node id, waits for the page to react (or
 //! navigate), and returns a fresh snapshot.
+//!
+//! With saved logins on ([`use_saved_logins`]), cookies are kept in the
+//! SQLite store rather than in a Chrome profile: loaded into the browser when
+//! it starts, and saved after every page, every action and at shutdown. The
+//! profile itself stays temporary, so several vefr processes can run at once
+//! (Chrome allows one instance per profile) and still share logins.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -27,6 +33,7 @@ use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 
 use crate::source::Document;
+use crate::store::{CookieKey, cookie_key};
 
 /// How long a page may take to load before we read what's there.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -63,6 +70,14 @@ pub enum Action {
 }
 
 static BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
+/// Load and save cookies in the store; see [`use_saved_logins`].
+static LOGINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep logins between runs: load saved cookies into the browser when it
+/// starts, and save its cookies as they change. Call before the first page.
+pub fn use_saved_logins(on: bool) {
+    LOGINS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 /// The browser process, kept apart from [`BROWSER`] so a signal handler can
 /// kill it without waiting for a page that's loading.
 static CHILD: Mutex<Option<(Child, PathBuf)>> = Mutex::new(None);
@@ -140,6 +155,14 @@ struct Browser {
     next_page: u64,
     /// Bumped on every use of a live page, for closing the least recent.
     clock: u64,
+    /// Where cookies are saved, with saved logins on.
+    logins: Option<Logins>,
+}
+
+struct Logins {
+    store: crate::store::Store,
+    /// Cookies the browser had at the last save, to notice ones it dropped.
+    seen: HashSet<CookieKey>,
 }
 
 struct LivePage {
@@ -153,6 +176,9 @@ struct LivePage {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        if !self.dead {
+            let _ = self.save_cookies();
+        }
         let _ = self.ws.close(None);
         kill_child();
     }
@@ -259,15 +285,25 @@ impl Browser {
             Ok(ws)
         };
         match connect() {
-            Ok(ws) => Ok(Browser {
-                ws,
-                next_id: 1,
-                dead: false,
-                events: VecDeque::new(),
-                pages: Vec::new(),
-                next_page: 1,
-                clock: 0,
-            }),
+            Ok(ws) => {
+                let mut browser = Browser {
+                    ws,
+                    next_id: 1,
+                    dead: false,
+                    events: VecDeque::new(),
+                    pages: Vec::new(),
+                    next_page: 1,
+                    clock: 0,
+                    logins: None,
+                };
+                if LOGINS.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Without the store, browse without saved logins rather than fail.
+                    if let Ok(store) = crate::store::Store::open() {
+                        browser.load_cookies(store)?;
+                    }
+                }
+                Ok(browser)
+            }
             Err(e) => {
                 kill_child();
                 Err(e)
@@ -286,10 +322,12 @@ impl Browser {
         match result {
             Ok((doc, Some(page))) => {
                 self.keep(page);
+                let _ = self.save_cookies();
                 Ok(doc)
             }
             Ok((doc, None)) => {
                 let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target_id }));
+                let _ = self.save_cookies();
                 Ok(doc)
             }
             Err(e) => {
@@ -403,6 +441,51 @@ impl Browser {
         Ok(out)
     }
 
+    /// Put the saved cookies into the browser.
+    fn load_cookies(&mut self, store: crate::store::Store) -> Result<()> {
+        let saved = store.cookies().unwrap_or_default();
+        let seen = saved.iter().filter_map(cookie_key).collect();
+        let params: Vec<Value> = saved.iter().filter_map(cookie_param).collect();
+        if !params.is_empty()
+            && self
+                .call(None, "Storage.setCookies", json!({ "cookies": params }))
+                .is_err()
+        {
+            // One bad cookie fails the batch: set them one by one instead.
+            for p in params {
+                let _ = self.call(None, "Storage.setCookies", json!({ "cookies": [p] }));
+            }
+        }
+        self.logins = Some(Logins { store, seen });
+        Ok(())
+    }
+
+    /// Save the browser's cookies, and forget the ones it dropped since the
+    /// last save (a logout, an expiry).
+    fn save_cookies(&mut self) -> Result<()> {
+        if self.logins.is_none() {
+            return Ok(());
+        }
+        let all = self.call(None, "Storage.getCookies", json!({}))?;
+        // Partitioned cookies belong to one embedding site; logins don't use them.
+        let current: Vec<Value> = all["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c.get("partitionKey").is_none())
+            .cloned()
+            .collect();
+        let keys: HashSet<CookieKey> = current.iter().filter_map(cookie_key).collect();
+        let logins = self.logins.as_mut().unwrap();
+        let gone: Vec<CookieKey> = logins.seen.difference(&keys).cloned().collect();
+        logins
+            .store
+            .save_cookies(&current, &gone)
+            .context("saving cookies")?;
+        logins.seen = keys;
+        Ok(())
+    }
+
     /// Keep a live page, closing the least recently used beyond [`MAX_LIVE`].
     fn keep(&mut self, mut page: LivePage) {
         self.clock += 1;
@@ -472,7 +555,9 @@ impl Browser {
             id: page.id,
             generation: page.generation,
         };
-        self.snapshot(s, "", Some(live))
+        let doc = self.snapshot(s, "", Some(live))?;
+        let _ = self.save_cookies();
+        Ok(doc)
     }
 
     /// A real mouse click in the middle of the element, so pages see the same
@@ -720,6 +805,32 @@ impl Browser {
     }
 }
 
+/// A saved cookie as `Storage.setCookies` takes it.
+fn cookie_param(c: &Value) -> Option<Value> {
+    if c.get("partitionKey").is_some() {
+        return None;
+    }
+    let mut p = json!({
+        "name": c["name"].as_str()?,
+        "value": c["value"].as_str()?,
+        "domain": c["domain"].as_str()?,
+        "path": c["path"].as_str().unwrap_or("/"),
+        "secure": c["secure"].as_bool().unwrap_or(false),
+        "httpOnly": c["httpOnly"].as_bool().unwrap_or(false),
+    });
+    if !c["session"].as_bool().unwrap_or(false)
+        && let Some(e) = c["expires"].as_f64().filter(|e| *e > 0.0)
+    {
+        p["expires"] = json!(e);
+    }
+    for k in ["sameSite", "priority", "sourceScheme", "sourcePort"] {
+        if let Some(v) = c.get(k) {
+            p[k] = v.clone();
+        }
+    }
+    Some(p)
+}
+
 #[cfg(unix)]
 fn running_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -744,6 +855,26 @@ pub fn looks_script_rendered(html: &str, body_markdown: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_cookies_become_set_cookie_params() {
+        let saved = json!({
+            "name": "sid", "value": "x", "domain": ".github.com", "path": "/",
+            "expires": 1.9e9, "size": 6, "httpOnly": true, "secure": true,
+            "session": false, "sameSite": "Lax", "priority": "Medium",
+        });
+        let p = cookie_param(&saved).unwrap();
+        assert_eq!(p["expires"], json!(1.9e9));
+        assert_eq!(p["sameSite"], "Lax");
+        assert!(p.get("size").is_none(), "read-only fields are left out");
+
+        let session = json!({ "name": "s", "value": "v", "domain": "a.example", "path": "/",
+                              "expires": -1, "session": true });
+        assert!(cookie_param(&session).unwrap().get("expires").is_none());
+        let partitioned = json!({ "name": "p", "value": "v", "domain": "a.example",
+                                  "path": "/", "partitionKey": { "topLevelSite": "https://b.example" } });
+        assert!(cookie_param(&partitioned).is_none());
+    }
 
     #[test]
     fn detects_app_shells() {

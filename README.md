@@ -176,6 +176,11 @@ Or to any MCP client that takes a JSON config (Claude Desktop, …):
 { "mcpServers": { "vefr": { "command": "vefr", "args": ["mcp"] } } }
 ```
 
+The agent's browser starts with no cookies. To let it use the sites you're
+logged in to in Vefr (and keep logins it makes), run `vefr mcp --logins`
+instead. It then acts as you on those sites, so only do that for agents you
+trust with your accounts.
+
 #### Benchmark
 
 Claude answered six questions twice: with its usual web-fetch tool, and with
@@ -283,9 +288,33 @@ Use them with `type` (`{"control": 4, "text": "terminal browsers", "submit": tru
 
 Clicks are real mouse events at the middle of the element, and typing goes
 through the browser's text input, so pages see the same events as from a
-person. Logins don't persist between runs yet (see the
-[roadmap](docs/ROADMAP.md)), and the six most recently used live pages stay
-open; older ones are closed and need a reload.
+person. The six most recently used live pages stay open; older ones are
+closed and need a reload.
+
+### Staying logged in
+
+Log in to a site once, in the reader or with `vefr read --ax`, and you stay
+logged in: Vefr saves the browser's cookies when they change and loads them
+the next time it starts Chrome. Logging out removes them again.
+
+```sh
+vefr logins                         # sites with saved logins: domain<TAB>cookies<TAB>expires
+vefr logins --remove github.com     # forget one site (and its subdomains)
+vefr logins --clear                 # forget them all
+vefr --private https://example.com  # this run: no saved logins, nothing saved
+```
+
+- **Which commands use them:** the reader and `vefr read` use saved logins
+  unless you pass `--private`. `vefr mcp` doesn't, unless you pass
+  `--logins` (see [For AI agents](#for-ai-agents)).
+- **Only with the browser:** they apply to pages rendered with `--js` or
+  `--ax`. The fast path without JavaScript doesn't send cookies.
+- **Session cookies are kept too:** cookies that a normal browser drops on
+  exit stay until the site removes them, because many logins use them.
+- **Where they're stored:** in `vefr.db` next to your history, readable only
+  by you (mode 600), but not encrypted. Treat that file like a password store.
+- **Several vefr processes at once** (the reader and an agent, say) share
+  logins.
 
 ### History and bookmarks from the shell
 

@@ -1,4 +1,4 @@
-//! Persistent history and bookmarks, in SQLite.
+//! Persistent history, bookmarks and browser cookies (saved logins), in SQLite.
 //!
 //! The database lives at `$VEFR_DATA_DIR/vefr.db`, or in the platform data
 //! directory (`~/.local/share/vefr` on Linux, `~/Library/Application Support/vefr`
@@ -35,7 +35,38 @@ const SCHEMA: &str = "
         title      TEXT NOT NULL,
         created_at INTEGER NOT NULL
     );
+    -- Browser cookies, as CDP cookie objects. expires is seconds since the
+    -- epoch, or -1 for a session cookie (kept until removed, so logins that
+    -- use one survive a restart).
+    CREATE TABLE IF NOT EXISTS cookies (
+        name    TEXT NOT NULL,
+        domain  TEXT NOT NULL,
+        path    TEXT NOT NULL,
+        expires REAL NOT NULL,
+        json    TEXT NOT NULL,
+        PRIMARY KEY (name, domain, path)
+    );
 ";
+
+/// What identifies a cookie: name, domain, path.
+pub type CookieKey = (String, String, String);
+
+/// The key of a CDP cookie object.
+pub fn cookie_key(cookie: &serde_json::Value) -> Option<CookieKey> {
+    let field = |k: &str| cookie[k].as_str().map(str::to_owned);
+    Some((field("name")?, field("domain")?, field("path")?))
+}
+
+/// A site with saved cookies, for `vefr logins`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Site {
+    /// The domain without a leading dot.
+    pub domain: String,
+    pub cookies: usize,
+    /// When the last cookie expires (local time, `YYYY-MM-DD`), or `None`
+    /// if they're all session cookies.
+    pub expires: Option<String>,
+}
 
 pub fn db_path() -> Result<PathBuf> {
     let dir = match std::env::var_os("VEFR_DATA_DIR") {
@@ -61,6 +92,12 @@ impl Store {
         }
         let conn =
             Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        // Cookies are as good as passwords: only the owner may read the file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         Self::init(conn)
     }
 
@@ -70,6 +107,8 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        // Several vefr processes (the reader, an MCP server) can share the file.
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.execute_batch(SCHEMA).context("creating tables")?;
         Ok(Store { conn })
     }
@@ -131,6 +170,90 @@ impl Store {
             .conn
             .execute("DELETE FROM bookmarks WHERE url = ?1", [url])?
             > 0)
+    }
+
+    /// Saved cookies that haven't expired, as CDP cookie objects. Expired
+    /// ones are deleted.
+    pub fn cookies(&self) -> Result<Vec<serde_json::Value>> {
+        self.conn.execute(
+            "DELETE FROM cookies WHERE expires >= 0 AND expires < ?1",
+            [now()],
+        )?;
+        let mut stmt = self.conn.prepare("SELECT json FROM cookies")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows {
+            if let Ok(v) = serde_json::from_str(&json?) {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Save the browser's `current` cookies, and delete `gone`: cookies this
+    /// process saw before that the browser no longer has (logged out,
+    /// expired). Cookies saved by other processes are left alone.
+    pub fn save_cookies(
+        &mut self,
+        current: &[serde_json::Value],
+        gone: &[CookieKey],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (name, domain, path) in gone {
+            tx.execute(
+                "DELETE FROM cookies WHERE name = ?1 AND domain = ?2 AND path = ?3",
+                params![name, domain, path],
+            )?;
+        }
+        for cookie in current {
+            let Some((name, domain, path)) = cookie_key(cookie) else {
+                continue;
+            };
+            let expires = match cookie["session"].as_bool() {
+                Some(true) => -1.0,
+                _ => cookie["expires"].as_f64().unwrap_or(-1.0),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO cookies (name, domain, path, expires, json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, domain, path, expires, cookie.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sites with saved cookies, by domain.
+    pub fn logins(&self) -> Result<Vec<Site>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ltrim(domain, '.') AS d, COUNT(*),
+                    CASE WHEN MAX(expires) < 0 THEN NULL
+                         ELSE date(MAX(expires), 'unixepoch', 'localtime') END
+             FROM cookies GROUP BY d ORDER BY d",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Site {
+                domain: r.get(0)?,
+                cookies: r.get::<_, i64>(1)? as usize,
+                expires: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Forget the cookies of `domain` and its subdomains. Returns how many.
+    pub fn remove_logins(&self, domain: &str) -> Result<usize> {
+        let domain = domain.trim().trim_start_matches('.').to_lowercase();
+        Ok(self.conn.execute(
+            "DELETE FROM cookies WHERE ltrim(lower(domain), '.') = ?1
+             OR lower(domain) LIKE '%.' || ?1",
+            [domain],
+        )?)
+    }
+
+    /// Forget all saved cookies. Returns how many.
+    pub fn clear_logins(&self) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM cookies", [])?)
     }
 
     fn items(&self, sql: &str, limit: usize) -> Result<Vec<Item>> {
@@ -219,6 +342,53 @@ mod tests {
         assert_eq!(s.bookmarks().unwrap()[0].title, "A");
         assert!(!s.toggle_bookmark("https://a.example/", "A").unwrap());
         assert!(s.bookmarks().unwrap().is_empty());
+    }
+
+    fn cookie(name: &str, domain: &str, expires: f64) -> serde_json::Value {
+        serde_json::json!({
+            "name": name, "value": "v", "domain": domain, "path": "/",
+            "expires": expires, "session": expires < 0.0,
+        })
+    }
+
+    #[test]
+    fn cookies_are_saved_merged_and_forgotten() {
+        let mut s = Store::open_in_memory().unwrap();
+        let later = (now() + 86_400) as f64;
+        s.save_cookies(
+            &[
+                cookie("sid", ".github.com", later),
+                cookie("tz", "github.com", -1.0),
+                cookie("a", "docs.example.org", later),
+                cookie("old", "x.example", 1000.0),
+            ],
+            &[],
+        )
+        .unwrap();
+        // Expired cookies are dropped on load.
+        assert_eq!(s.cookies().unwrap().len(), 3);
+
+        // Another process logged out of docs.example.org; github stays.
+        let gone = [cookie_key(&cookie("a", "docs.example.org", later)).unwrap()];
+        s.save_cookies(&[], &gone).unwrap();
+        let sites = s.logins().unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].domain, "github.com");
+        assert_eq!(sites[0].cookies, 2);
+        assert!(sites[0].expires.is_some());
+
+        // Removing a domain covers its subdomains, and nothing else.
+        s.save_cookies(
+            &[
+                cookie("b", "api.github.com", -1.0),
+                cookie("c", "notgithub.com", -1.0),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(s.remove_logins("GitHub.com").unwrap(), 3);
+        assert_eq!(s.logins().unwrap()[0].domain, "notgithub.com");
+        assert_eq!(s.clear_logins().unwrap(), 1);
     }
 
     #[test]
