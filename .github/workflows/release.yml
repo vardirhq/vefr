@@ -8,19 +8,21 @@ name: Release
 on:
   release:
     types: [published]
-  # Build (or rebuild) the files for an existing release.
+  # Build (or rebuild) the files for an existing release: run it on the tag,
+  # or on any branch with the tag as input. Apps that start workflows without
+  # inputs (such as Varde) use the first.
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release, such as v0.3.0"
-        required: true
+        description: "Tag to release, such as v0.3.0 (empty: the tag it runs on)"
+        required: false
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
 
 jobs:
   verify:
@@ -40,7 +42,7 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           if [ "v$version" != "$TAG" ]; then
-            echo "::error::tag $TAG doesn't match Cargo.toml version $version"
+            echo "::error::tag $TAG doesn't match Cargo.toml version $version (run on a release tag, or give the tag as input)"
             exit 1
           fi
           if ! grep -q "^## \[$version\]" CHANGELOG.md; then
@@ -134,7 +136,7 @@ jobs:
           fi
 
   crates-io:
-    needs: release
+    needs: [verify, release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -144,9 +146,16 @@ jobs:
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
             echo "::notice::CARGO_REGISTRY_TOKEN isn't set; skipping crates.io"
+            exit 0
+          fi
+          # A version can be uploaded only once; a re-run skips it.
+          if curl -sf -A "vefr-release (github.com/vardirhq/vefr)" \
+              "https://crates.io/api/v1/crates/vefr/$VERSION" > /dev/null; then
+            echo "::notice::vefr $VERSION is already on crates.io; skipping"
             exit 0
           fi
           cargo publish --locked
