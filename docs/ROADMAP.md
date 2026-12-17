@@ -24,7 +24,7 @@ Each stage should be useful by itself.
 - [x] Highlight search matches
 - [x] Same-page anchors (`#section` links), also when opening a URL with a fragment
 - [x] Mouse: wheel scrolling and clickable links
-- [ ] Persistent history and bookmarks in SQLite
+- [x] Persistent history and bookmarks in SQLite (`B`, `gh`, `gb`, `vefr history`, `vefr bookmarks`)
 - [ ] Tabs
 
 ## 0.3: the heavy path (headless Chromium over CDP)

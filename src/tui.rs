@@ -17,7 +17,11 @@ use ratatui::widgets::Paragraph;
 
 use crate::layout::{Layout, layout};
 use crate::source::Document;
+use crate::store::{self, Store};
 use crate::{reader, render, source};
+
+/// How many entries the built-in history page shows.
+const HISTORY_PAGE_LIMIT: usize = 500;
 
 /// Widest the text column gets, for comfortable reading.
 const MAX_WIDTH: u16 = 100;
@@ -38,6 +42,8 @@ Press `o` to open a URL, or start with `vefr <url>`.
 - `H` / `L` (or `Backspace`): back / forward
 - `o`: open a URL · `O`: edit the current URL
 - `/`: search · `n` / `N`: next / previous match
+- `B`: bookmark this page (or remove the bookmark)
+- `gh`: [history](vefr:history) · `gb`: [bookmarks](vefr:bookmarks)
 - `r`: toggle reader view and full page · `R`: reload · `Esc`: cancel loading
 - `q`: quit
 ";
@@ -49,6 +55,8 @@ struct Entry {
     scroll: usize,
     title: String,
     markdown: String,
+    /// A built-in page such as `vefr:history`, generated rather than fetched.
+    internal: bool,
 }
 
 impl Entry {
@@ -59,9 +67,24 @@ impl Entry {
             scroll: 0,
             title: String::new(),
             markdown: String::new(),
+            internal: false,
         };
         entry.render()?;
         Ok(entry)
+    }
+
+    fn internal(name: &str, title: &str, markdown: String) -> Self {
+        Entry {
+            doc: Document {
+                html: String::new(),
+                url: Some(name.to_owned()),
+            },
+            full: false,
+            scroll: 0,
+            title: title.to_owned(),
+            markdown,
+            internal: true,
+        }
     }
 
     fn render(&mut self) -> Result<()> {
@@ -135,6 +158,8 @@ struct App {
     text_area: Rect,
     start_full: bool,
     quit: bool,
+    /// History and bookmarks; `None` if the database couldn't be opened.
+    store: Option<Store>,
 }
 
 pub fn run(target: Option<String>, full: bool) -> Result<()> {
@@ -171,7 +196,12 @@ impl App {
             text_area: Rect::default(),
             start_full: full,
             quit: false,
+            store: None,
         };
+        match Store::open() {
+            Ok(store) => app.store = Some(store),
+            Err(err) => app.status = format!("History and bookmarks are off: {err:#}"),
+        }
         if let Some(target) = target {
             app.start_load(target, false);
         }
@@ -245,7 +275,99 @@ impl App {
     }
 
     fn navigate(&mut self, target: String) {
-        self.start_load(target, false);
+        if target.starts_with("vefr:") {
+            if let Some(entry) = self.internal_page(&target) {
+                self.push_entry(entry);
+            }
+        } else {
+            self.start_load(target, false);
+        }
+    }
+
+    fn reload(&mut self) {
+        let Some(entry) = self.current() else {
+            self.status = "Nothing to reload".into();
+            return;
+        };
+        let url = entry.doc.url.clone().unwrap_or_default();
+        if entry.internal {
+            if let Some(mut fresh) = self.internal_page(&url) {
+                fresh.scroll = self.scroll;
+                self.history[self.pos] = fresh;
+                self.invalidate();
+            }
+        } else if !url.is_empty() {
+            self.start_load(url, true);
+        }
+    }
+
+    /// Build a built-in page (`vefr:history`, `vefr:bookmarks`).
+    fn internal_page(&mut self, name: &str) -> Option<Entry> {
+        let Some(store) = &self.store else {
+            self.status = "History and bookmarks are off".into();
+            return None;
+        };
+        let page = match name {
+            "vefr:history" => store.history(HISTORY_PAGE_LIMIT).map(|items| {
+                let md = store::list_page("History", &items, "No pages visited yet.");
+                Entry::internal(name, "History", md)
+            }),
+            "vefr:bookmarks" => store.bookmarks().map(|items| {
+                let md = store::list_page(
+                    "Bookmarks",
+                    &items,
+                    "No bookmarks yet. Press `B` on a page to add one.",
+                );
+                Entry::internal(name, "Bookmarks", md)
+            }),
+            _ => {
+                self.status = format!("Unknown page {name}");
+                return None;
+            }
+        };
+        page.map_err(|err| self.status = format!("Error: {err:#}"))
+            .ok()
+    }
+
+    /// Show `entry` as a new page, dropping any forward history.
+    fn push_entry(&mut self, entry: Entry) {
+        self.save_scroll();
+        if !self.history.is_empty() {
+            self.history.truncate(self.pos + 1);
+        }
+        self.history.push(entry);
+        self.pos = self.history.len() - 1;
+        self.scroll = 0;
+        self.search = None;
+        self.status.clear();
+        self.invalidate();
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(entry) = self.current().filter(|e| !e.internal) else {
+            self.status = "Nothing to bookmark".into();
+            return;
+        };
+        let (Some(store), Some(url)) = (&self.store, entry.doc.url.as_deref()) else {
+            self.status = "History and bookmarks are off".into();
+            return;
+        };
+        self.status = match store.toggle_bookmark(url, &entry.title) {
+            Ok(true) => "Bookmarked".into(),
+            Ok(false) => "Bookmark removed".into(),
+            Err(err) => format!("Error: {err:#}"),
+        };
+    }
+
+    fn is_bookmarked(&self) -> bool {
+        let url = self
+            .current()
+            .filter(|e| !e.internal)
+            .and_then(|e| e.doc.url.as_deref());
+        match (&self.store, url) {
+            (Some(store), Some(url)) => store.is_bookmarked(url).unwrap_or(false),
+            _ => false,
+        }
     }
 
     /// Fetch and extract `target` on a worker thread. Any load already in
@@ -296,16 +418,14 @@ impl App {
                 self.invalidate();
             }
             Ok(entry) => {
-                self.save_scroll();
-                if !self.history.is_empty() {
-                    self.history.truncate(self.pos + 1);
+                if let (Some(store), Some(url)) = (&self.store, entry.doc.url.as_deref())
+                    && let Err(err) = store.record_visit(url, &entry.title)
+                {
+                    self.status = format!("Couldn't save history: {err:#}");
                 }
-                self.history.push(entry);
-                self.pos = self.history.len() - 1;
-                self.scroll = 0;
-                self.search = None;
-                self.status.clear();
-                self.invalidate();
+                let status = std::mem::take(&mut self.status);
+                self.push_entry(entry);
+                self.status = status;
                 self.pending_anchor = loading.fragment;
             }
             Err(err) => self.status = format!("Error: {err:#}"),
@@ -338,7 +458,7 @@ impl App {
     }
 
     fn toggle_full(&mut self) {
-        let Some(entry) = self.history.get_mut(self.pos) else {
+        let Some(entry) = self.history.get_mut(self.pos).filter(|e| !e.internal) else {
             return;
         };
         entry.full = !entry.full;
@@ -406,7 +526,10 @@ impl App {
     fn follow(&mut self, url: &str) {
         if let Some(fragment) = self.same_page_fragment(url) {
             self.jump_to_anchor(&fragment);
-        } else if url.starts_with("http://") || url.starts_with("https://") {
+        } else if url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("vefr:")
+        {
             self.navigate(url.to_owned());
         } else {
             self.status = format!("Can't open {url}");
@@ -506,6 +629,9 @@ impl App {
         self.status.clear();
 
         match key.code {
+            // Two-key `g` commands first, so `gb` isn't taken by `b`.
+            KeyCode::Char('h') if was_g => self.navigate("vefr:history".into()),
+            KeyCode::Char('b') if was_g => self.navigate("vefr:bookmarks".into()),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => {
                 self.cancel_load();
@@ -519,6 +645,7 @@ impl App {
             KeyCode::Char(' ') | KeyCode::PageDown => self.scroll_by(page),
             KeyCode::Char('b') | KeyCode::PageUp => self.scroll_by(-page),
             KeyCode::Char('g') if was_g => self.scroll = 0,
+            KeyCode::Char('B') => self.toggle_bookmark(),
             KeyCode::Char('g') => self.pending_g = true,
             KeyCode::Home => self.scroll = 0,
             KeyCode::Char('G') | KeyCode::End => self.scroll = self.max_scroll(),
@@ -537,15 +664,10 @@ impl App {
             KeyCode::Char('n') => self.find(true, false),
             KeyCode::Char('N') => self.find(false, false),
             KeyCode::Char('r') => self.toggle_full(),
-            KeyCode::Char('R') => match self.current().and_then(|e| e.doc.url.clone()) {
-                Some(url) => {
-                    self.start_load(url, true);
-                }
-                None => self.status = "Nothing to reload".into(),
-            },
+            KeyCode::Char('R') => self.reload(),
             KeyCode::Char('?') => {
                 self.status =
-                    "f links · o open · / search · H/L back/fwd · r reader/full · q quit".into()
+                    "f links · o open · / search · H/L back/fwd · B bookmark · gh/gb history/bookmarks · q quit".into()
             }
             _ => {}
         }
@@ -591,7 +713,13 @@ impl App {
         // Title bar.
         let bar = Style::new().bg(Color::DarkGray).fg(Color::White);
         let (title, url) = match self.current() {
-            Some(e) => (e.title.clone(), e.doc.url.clone().unwrap_or_default()),
+            Some(e) => {
+                let star = if self.is_bookmarked() { "★ " } else { "" };
+                (
+                    format!("{star}{}", e.title),
+                    e.doc.url.clone().unwrap_or_default(),
+                )
+            }
             None => ("Vefr".into(), String::new()),
         };
         let title_line = Line::from(vec![

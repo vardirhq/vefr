@@ -91,6 +91,9 @@ struct Builder {
     lists: Vec<ListState>,
     /// Prefix for the first line of the pending block (bullet), if any.
     pending_bullet: Option<String>,
+    /// Width of the current list item's bullet, so later lines of the item
+    /// (after a line break or in a second paragraph) line up under its text.
+    item_hang: Option<usize>,
     quote_depth: usize,
     in_code_block: bool,
     in_image: bool,
@@ -300,7 +303,10 @@ impl Builder {
                     self.blank();
                 }
             }
-            TagEnd::Item => self.flush(),
+            TagEnd::Item => {
+                self.flush();
+                self.item_hang = None;
+            }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
@@ -352,11 +358,15 @@ impl Builder {
         }
 
         let indent = self.indent();
-        let first_prefix = format!("{indent}{}", bullet.as_deref().unwrap_or(""));
-        let rest_prefix = format!(
-            "{indent}{}",
-            " ".repeat(bullet.as_deref().map_or(0, |b| b.width()))
-        );
+        if let Some(b) = &bullet {
+            self.item_hang = Some(b.width());
+        }
+        let hang = " ".repeat(self.item_hang.unwrap_or(0));
+        let first_prefix = match &bullet {
+            Some(b) => format!("{indent}{b}"),
+            None => format!("{indent}{hang}"),
+        };
+        let rest_prefix = format!("{indent}{hang}");
 
         // Split into words, keeping each word's style and link.
         let mut words: Vec<(String, Style, Option<usize>, bool)> = Vec::new(); // (word, style, link, space_before)
@@ -553,6 +563,12 @@ mod tests {
             plain(&l),
             ["• first item", "• second", "", "  rust", "  let x = 1;"]
         );
+    }
+
+    #[test]
+    fn list_item_continuation_lines_hang_under_the_text() {
+        let l = layout("- first  \n  second line\n- next", 40);
+        assert_eq!(plain(&l), ["• first", "  second line", "• next"]);
     }
 
     #[test]
