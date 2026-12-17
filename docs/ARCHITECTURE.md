@@ -67,8 +67,13 @@ Design choices:
 - **Agents get the same pipeline as people.** `vefr mcp` and `--json` reuse
   extraction and tidying, then number the links. Agent output puts link URLs
   in one list after the text, so a page full of long URLs costs fewer tokens.
-  Long pages are split at line breaks into ~20,000-character parts; `find`
-  searches the whole page.
+  Every response is fitted to a budget with its link list included
+  (~20,000 characters per part; parts end at line breaks and shrink on
+  link-dense text). Pages that would cost more than 8,000 characters open as
+  an outline of Markdown headings (each spanning to the next heading of the
+  same or higher level) plus the opening; `section` reads one, `find`
+  searches the whole page. These came out of the
+  [agent browsing benchmark](benchmarks/2026-12-agent-browsing.md).
 - **The MCP server is hand-written.** It's ~150 lines over `serde_json`
   (initialize, ping, tools/list, tools/call), with no SDK and no async
   runtime. The page loader is injected, so tests run a full browsing session
