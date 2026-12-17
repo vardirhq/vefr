@@ -4,6 +4,7 @@ mod layout;
 mod reader;
 mod render;
 mod source;
+mod store;
 mod tui;
 
 use std::io::IsTerminal;
@@ -41,6 +42,21 @@ struct BrowseArgs {
 enum Command {
     /// Fetch a page and show its main content as readable text.
     Read(ReadArgs),
+    /// List recently visited pages (newest first): `when<TAB>url<TAB>title`.
+    History {
+        /// How many pages to list.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// Delete all history instead of listing it.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// List bookmarks (newest first): `when<TAB>url<TAB>title`.
+    Bookmarks {
+        /// Remove the bookmark for this URL instead of listing.
+        #[arg(long, value_name = "URL")]
+        remove: Option<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -80,7 +96,34 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Read(args)) => read(args),
+        Some(Command::History { limit, clear }) => {
+            let store = store::Store::open()?;
+            if clear {
+                let n = store.clear_history()?;
+                eprintln!("Deleted {n} history entries.");
+                return Ok(());
+            }
+            print_items(&store.history(limit)?);
+            Ok(())
+        }
+        Some(Command::Bookmarks { remove }) => {
+            let store = store::Store::open()?;
+            if let Some(url) = remove {
+                if !store.remove_bookmark(&url)? {
+                    anyhow::bail!("no bookmark for {url}");
+                }
+                return Ok(());
+            }
+            print_items(&store.bookmarks()?);
+            Ok(())
+        }
         None => browse(cli.browse),
+    }
+}
+
+fn print_items(items: &[store::Item]) {
+    for item in items {
+        println!("{}\t{}\t{}", item.when, item.url, item.title);
     }
 }
 

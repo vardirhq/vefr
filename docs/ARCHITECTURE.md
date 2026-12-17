@@ -21,6 +21,7 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/reader.rs` | `extract()` produces a `Page`. Reader mode uses `dom_smoothie`. Full mode removes `<head>`, scripts and empty links, and makes links absolute. |
 | `src/render.rs` | Builds the Markdown document and prints it styled. Removes a duplicated title heading.              |
 | `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
+| `src/store.rs`  | SQLite history and bookmarks (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
 | `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
 
 Design choices:
@@ -45,6 +46,12 @@ Design choices:
 - **Links know their full extent.** `layout.rs` records every on-screen piece
   of every link (`LinkArea`), including pieces wrapped onto later lines, so a
   mouse click anywhere on a link follows it.
+- **Built-in pages are just Markdown.** `vefr:history` and `vefr:bookmarks` are
+  generated as Markdown link lists and shown as normal history entries, so
+  hints, search, mouse and back/forward work on them with no extra code. `R`
+  regenerates them. They're never recorded in history or bookmarked.
+- **Persistence is optional.** The store is opened once at start-up. If that
+  fails, the reader shows why in the status bar and carries on without it.
 - **History keeps the HTML.** Each history entry stores the fetched document,
   so back/forward and the reader/full toggle never refetch. `R` reloads.
 - **Fall back instead of failing.** If readability can't find an article, Vefr

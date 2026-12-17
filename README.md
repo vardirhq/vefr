@@ -46,6 +46,8 @@ vefr                                  # start empty; press `o` to open a URL
 | `H` / `L`, `←` / `→`, `Backspace` | Back / forward                               |
 | `o` / `O`                   | Open a URL / edit the current URL                  |
 | `/`, then `n` / `N`         | Search (matches are highlighted); next / previous  |
+| `B`                         | Bookmark this page, or remove its bookmark (★ in the title bar) |
+| `gh` / `gb`                 | Open history / bookmarks                           |
 | `r`                         | Switch between reader view and full page (no refetch) |
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
@@ -56,6 +58,10 @@ vefr                                  # start empty; press `o` to open a URL
 Links to `#sections` jump to that part of the page, including when you open a
 URL that ends in one. The mouse is captured for scrolling and clicking, so to
 select text hold Shift (Option on macOS) while dragging.
+
+Every page you open is saved to your history. History and bookmarks are
+ordinary pages inside the reader (`vefr:history`, `vefr:bookmarks`), so link
+hints, search and the mouse all work there.
 
 Pages load in the background: you can keep reading, and a spinner in the
 status bar shows progress until the new page arrives.
@@ -96,6 +102,27 @@ curl -s https://example.com | vefr read - --base https://example.com
 
 The output starts with the page title, then a line with the byline, site name
 and source URL (when known), then the content.
+
+### History and bookmarks from the shell
+
+```sh
+vefr history              # recent pages: when<TAB>url<TAB>title
+vefr history -n 10
+vefr history --clear      # delete all history
+vefr bookmarks            # list bookmarks, same format
+vefr bookmarks --remove https://example.com/
+```
+
+The output is tab-separated, so it pipes into `cut`, `fzf` and friends:
+
+```sh
+vefr "$(vefr bookmarks | fzf | cut -f2)"
+```
+
+Data is stored in SQLite at `~/.local/share/vefr/vefr.db` on Linux
+(`~/Library/Application Support/vefr/vefr.db` on macOS). Set `VEFR_DATA_DIR` to
+use a different directory. If the database can't be opened, the reader still
+works without history and bookmarks.
 
 ## How it works
 
