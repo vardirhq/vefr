@@ -8,12 +8,19 @@ name: Release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  # Build (or rebuild) the release for a tag that already exists.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, such as v0.3.0"
+        required: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   verify:
@@ -22,6 +29,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -30,8 +39,8 @@ jobs:
         name: Tag matches Cargo.toml and CHANGELOG.md
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME doesn't match Cargo.toml version $version"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG doesn't match Cargo.toml version $version"
             exit 1
           fi
           if ! grep -q "^## \[$version\]" CHANGELOG.md; then
@@ -59,6 +68,8 @@ jobs:
       NAME: vefr-v${{ needs.verify.outputs.version }}-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -100,6 +111,8 @@ jobs:
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -109,19 +122,30 @@ jobs:
           (cd dist && sha256sum vefr-* > SHA256SUMS)
           packaging/homebrew-formula.sh "$VERSION" dist > dist/vefr.rb
           packaging/release-notes.sh "$VERSION" > notes.md
-      - name: Create the release
+      - name: Create the release, or add the files to an existing one
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          flags=()
-          if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "v$VERSION" dist/* --title "Vefr $VERSION" --notes-file notes.md "${flags[@]}"
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            # Made by hand with the tag, or a re-run: replace the files, and
+            # fill in the notes only if there are none.
+            gh release upload "v$VERSION" dist/* --clobber
+            if [ -z "$(gh release view "v$VERSION" --json body --jq .body)" ]; then
+              gh release edit "v$VERSION" --notes-file notes.md
+            fi
+          else
+            flags=()
+            if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "v$VERSION" dist/* --title "Vefr $VERSION" --notes-file notes.md "${flags[@]}"
+          fi
 
   crates-io:
     needs: release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Publish to crates.io
         env:

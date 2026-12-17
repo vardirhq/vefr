@@ -17,6 +17,15 @@ when a version tag is pushed.
 
 A tag with a suffix (`v0.4.0-rc.1`) becomes a pre-release.
 
+If the release already exists (made by hand on GitHub along with the tag),
+the workflow adds its files to it, and fills in the notes only if they're
+empty. To build the files again for an existing tag, run the workflow by hand
+(Actions → Release → Run workflow) with the tag, or:
+
+```sh
+gh workflow run release.yml -f tag=vX.Y.Z
+```
+
 ## What the workflow does
 
 1. **verify**: the tag must match `Cargo.toml` and have a `CHANGELOG.md`
