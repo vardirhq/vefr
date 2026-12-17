@@ -129,14 +129,19 @@ on stdin/stdout and gives an agent a small text browser:
 
 | Tool     | What it does                                                                 |
 | -------- | ---------------------------------------------------------------------------- |
-| `open`   | Open a URL (`mode`: `reader`, the default, or `full`) and return it as Markdown |
-| `follow` | Open link `[n]` from the current page                                        |
-| `more`   | Next part of a long page (pages come in ~20,000-character parts)             |
-| `find`   | Search the whole current page; matching lines with context                   |
-| `back`   | Return to the previous page                                                  |
+| `open`    | Open a URL (`mode`: `reader`, the default, or `full`) and return it as Markdown |
+| `follow`  | Open link `[n]` from the current page                                       |
+| `section` | Read section `n` from a long page's outline                                 |
+| `more`    | Next part of the page (parts are at most ~20,000 characters, links included) |
+| `find`    | Search the whole current page; matching lines with context                  |
+| `back`    | Return to the previous page                                                 |
 
 Pages show links as `[text][n]` with the URLs listed once after the text, so
 long URLs aren't repeated inline and the agent can follow a link by its number.
+Pass `urls: false` to `open` or `follow` to leave the URL list out entirely,
+which helps on link-heavy listings. Pages that would cost more than 8,000
+characters open as an **outline** of numbered sections plus the opening text,
+so the agent reads only the section it needs.
 Only `http`/`https` URLs can be opened (no local files). Agent browsing isn't
 saved to your history.
 
@@ -151,6 +156,28 @@ Or to any MCP client that takes a JSON config (Claude Desktop, …):
 ```json
 { "mcpServers": { "vefr": { "command": "vefr", "args": ["mcp"] } } }
 ```
+
+#### Benchmark
+
+Claude answered six questions twice: with its usual web-fetch tool, and with
+`vefr mcp`. The questions were registered in advance and every answer was
+checked against the page source.
+[Full write-up](docs/benchmarks/2026-12-agent-browsing.md).
+
+|                                  | Usual web-fetch tool | Vefr          |
+| -------------------------------- | -------------------- | ------------- |
+| Correct answers                  | 5 / 6                | 5 / 6         |
+| Text entering the agent's context | ~5.7k chars         | 34k chars     |
+| Hidden model tokens spent        | 96,625               | 0             |
+| Total wall time                  | ~50 s                | ~4 s          |
+
+Both missed the one page that needs JavaScript. The usual tool shows the agent
+less text because a second model reads each page and summarizes it, which
+costs about 10× more tokens overall and leaves the agent with no way to check
+the summary against the page. Vefr gives the page text itself, about 12×
+faster. The first round found three Vefr problems (oversized parts, no way to
+skip to the relevant section, link-heavy listings). They were fixed before the
+second round, which cut Vefr's text from 77k to 34k characters.
 
 ### History and bookmarks from the shell
 
