@@ -383,7 +383,7 @@ cargo run -- https://example.com      # interactive
 cargo test -- --ignored               # tests that need Chrome or Chromium
 ```
 
-Releases are built by GitHub Actions from a version tag; see
+Publishing a release on GitHub builds and attaches the binaries; see
 [docs/RELEASING.md](docs/RELEASING.md) and the [changelog](CHANGELOG.md).
 
 ## License

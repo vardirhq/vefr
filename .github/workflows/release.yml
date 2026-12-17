@@ -1,14 +1,14 @@
 name: Release
 
-# Push a tag like v0.3.0 (matching Cargo.toml) to build binaries for Linux,
-# macOS and Windows, publish a GitHub release with them, and, when the
-# secrets are set, publish to crates.io and update the Homebrew tap.
-# See docs/RELEASING.md.
+# Publishing a release on GitHub (with a new tag like v0.3.0, matching
+# Cargo.toml) builds binaries for Linux, macOS and Windows and attaches them
+# to that release, and, when the secrets are set, publishes to crates.io and
+# updates the Homebrew tap. See docs/RELEASING.md.
 
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
-  # Build (or rebuild) the release for a tag that already exists.
+  release:
+    types: [published]
+  # Build (or rebuild) the files for an existing release.
   workflow_dispatch:
     inputs:
       tag:
@@ -20,7 +20,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
 
 jobs:
   verify:
@@ -122,21 +122,15 @@ jobs:
           (cd dist && sha256sum vefr-* > SHA256SUMS)
           packaging/homebrew-formula.sh "$VERSION" dist > dist/vefr.rb
           packaging/release-notes.sh "$VERSION" > notes.md
-      - name: Create the release, or add the files to an existing one
+      - name: Attach the files to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "v$VERSION" > /dev/null 2>&1; then
-            # Made by hand with the tag, or a re-run: replace the files, and
-            # fill in the notes only if there are none.
-            gh release upload "v$VERSION" dist/* --clobber
-            if [ -z "$(gh release view "v$VERSION" --json body --jq .body)" ]; then
-              gh release edit "v$VERSION" --notes-file notes.md
-            fi
-          else
-            flags=()
-            if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
-            gh release create "v$VERSION" dist/* --title "Vefr $VERSION" --notes-file notes.md "${flags[@]}"
+          # --clobber: a re-run replaces the files from the last one.
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          # Keep notes written on GitHub; fill them in from the changelog if empty.
+          if [ -z "$(gh release view "$TAG" --json body --jq .body --repo "$GITHUB_REPOSITORY")" ]; then
+            gh release edit "$TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
           fi
 
   crates-io:
@@ -171,7 +165,7 @@ jobs:
             echo "::notice::HOMEBREW_TAP_TOKEN isn't set; skipping the tap (vefr.rb is attached to the release)"
             exit 0
           fi
-          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern vefr.rb
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern vefr.rb
           gh repo clone "$TAP" tap -- --depth 1
           mkdir -p tap/Formula
           mv vefr.rb tap/Formula/vefr.rb
