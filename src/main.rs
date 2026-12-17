@@ -32,8 +32,8 @@ struct Cli {
 /// `vefr [target]`: open the interactive reader.
 #[derive(clap::Args)]
 struct BrowseArgs {
-    /// URL, local HTML file, or `-` for stdin. Omit to start with an empty page.
-    target: Option<String>,
+    /// URLs or local HTML files, one tab each. Omit to start with an empty page.
+    targets: Vec<String>,
 
     /// Start in full-page view instead of reader view.
     #[arg(long)]
@@ -145,27 +145,34 @@ fn print_items(items: &[store::Item]) {
 }
 
 fn browse(args: BrowseArgs) -> Result<()> {
-    // Not on a terminal (piped or redirected): behave like `vefr read --markdown`.
+    // Not on a terminal (piped or redirected): behave like `vefr read --markdown`,
+    // one page after another.
     if !std::io::stdout().is_terminal() {
-        let Some(target) = args.target else {
+        if args.targets.is_empty() {
             anyhow::bail!(
                 "no URL given (stdout is not a terminal, so there is no interactive mode)"
             );
-        };
-        return read(ReadArgs {
-            target,
-            markdown: true,
-            styled: false,
-            json: false,
-            full: args.full,
-            width: None,
-            base: None,
-        });
+        }
+        for (i, target) in args.targets.into_iter().enumerate() {
+            if i > 0 {
+                writeln!(std::io::stdout(), "\n---\n")?;
+            }
+            read(ReadArgs {
+                target,
+                markdown: true,
+                styled: false,
+                json: false,
+                full: args.full,
+                width: None,
+                base: None,
+            })?;
+        }
+        return Ok(());
     }
-    if args.target.as_deref() == Some("-") {
+    if args.targets.iter().any(|t| t == "-") {
         anyhow::bail!("reading stdin isn't supported in interactive mode; use `vefr read -`");
     }
-    tui::run(args.target, args.full)
+    tui::run(args.targets, args.full)
 }
 
 fn read(args: ReadArgs) -> Result<()> {

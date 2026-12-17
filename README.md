@@ -33,6 +33,7 @@ cargo build --release
 ```sh
 vefr https://blog.rust-lang.org/      # open the interactive reader
 vefr news.ycombinator.com --full      # start in full-page view
+vefr lobste.rs news.ycombinator.com   # one tab per URL
 vefr                                  # start empty; press `o` to open a URL
 ```
 
@@ -43,6 +44,9 @@ vefr                                  # start empty; press `o` to open a URL
 | `Space` / `b`, `PgDn`/`PgUp`| Scroll a full page                                 |
 | `gg` / `G`, `Home` / `End`  | Top / bottom                                       |
 | `f`                         | Label visible links; type a label to follow it     |
+| `F`                         | Same, but open the link in a new background tab    |
+| `t` / `x`                   | New tab (starts at the URL prompt) / close tab     |
+| `gt` / `gT`, `Tab` / `Shift-Tab` | Next / previous tab                           |
 | `H` / `L`, `←` / `→`, `Backspace` | Back / forward                               |
 | `o` / `O`                   | Open a URL / edit the current URL                  |
 | `/`, then `n` / `N`         | Search (matches are highlighted); next / previous  |
@@ -54,6 +58,7 @@ vefr                                  # start empty; press `o` to open a URL
 | `q`, `Ctrl-c`               | Quit                                               |
 | `Esc`                       | Cancel a page load, prompt or link hints           |
 | Mouse wheel / click         | Scroll / follow the link under the pointer         |
+| Middle-click                | Open a link in a new tab; on the tab bar, close the tab |
 
 Links to `#sections` jump to that part of the page, including when you open a
 URL that ends in one. The mouse is captured for scrolling and clicking, so to
@@ -62,6 +67,9 @@ select text hold Shift (Option on macOS) while dragging.
 Every page you open is saved to your history. History and bookmarks are
 ordinary pages inside the reader (`vefr:history`, `vefr:bookmarks`), so link
 hints, search and the mouse all work there.
+
+With more than one tab open, a tab bar appears at the top; click a tab to
+switch to it. Each tab has its own history, scroll position and search.
 
 Pages load in the background: you can keep reading, and a spinner in the
 status bar shows progress until the new page arrives.

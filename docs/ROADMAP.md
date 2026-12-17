@@ -14,7 +14,7 @@ Each stage should be useful by itself.
 - [x] `vefr mcp`: MCP server so AI agents can browse (`open`, `follow`, `section`, `more`, `find`, `back`)
 - [x] Outlines for long pages, size-capped parts, `urls=false` ([benchmark](benchmarks/2026-12-agent-browsing.md))
 
-## 0.2: interactive reader (Ratatui) ✅ mostly
+## 0.2: interactive reader (Ratatui) ✅
 
 - [x] Scrollable view with vim keys (`j`/`k`, `d`/`u`, `gg`/`G`)
 - [x] Search with `/`, `n`, `N`
@@ -27,7 +27,7 @@ Each stage should be useful by itself.
 - [x] Same-page anchors (`#section` links), also when opening a URL with a fragment
 - [x] Mouse: wheel scrolling and clickable links
 - [x] Persistent history and bookmarks in SQLite (`B`, `gh`, `gb`, `vefr history`, `vefr bookmarks`)
-- [ ] Tabs
+- [x] Tabs (`t`, `x`, `gt`/`gT`, `F`, middle-click, tab bar, `vefr url1 url2`)
 
 ## 0.3: the heavy path (headless Chromium over CDP)
 

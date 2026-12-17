@@ -54,6 +54,11 @@ Design choices:
   regenerates them. They're never recorded in history or bookmarked.
 - **Persistence is optional.** The store is opened once at start-up. If that
   fails, the reader shows why in the status bar and carries on without it.
+- **Tabs swap state in and out.** `App`'s own fields hold the active tab
+  (history, scroll, layout, search, load in flight); the other tabs wait as
+  `TabState`s and `swap_active` exchanges them on switch, so the rest of the
+  reader only ever deals with "the current tab". A load that finishes in a
+  background tab briefly swaps that tab in to apply its result.
 - **History keeps the HTML.** Each history entry stores the fetched document,
   so back/forward and the reader/full toggle never refetch. `R` reloads.
 - **One renderer.** Styled `vefr read` output and the interactive reader use
