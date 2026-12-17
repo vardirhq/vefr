@@ -45,12 +45,17 @@ vefr                                  # start empty; press `o` to open a URL
 | `f`                         | Label visible links; type a label to follow it     |
 | `H` / `L`, `←` / `→`, `Backspace` | Back / forward                               |
 | `o` / `O`                   | Open a URL / edit the current URL                  |
-| `/`, then `n` / `N`         | Search; next / previous match                      |
+| `/`, then `n` / `N`         | Search (matches are highlighted); next / previous  |
 | `r`                         | Switch between reader view and full page (no refetch) |
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
 | `q`, `Ctrl-c`               | Quit                                               |
 | `Esc`                       | Cancel a page load, prompt or link hints           |
+| Mouse wheel / click         | Scroll / follow the link under the pointer         |
+
+Links to `#sections` jump to that part of the page, including when you open a
+URL that ends in one. The mouse is captured for scrolling and clicking, so to
+select text hold Shift (Option on macOS) while dragging.
 
 Pages load in the background: you can keep reading, and a spinner in the
 status bar shows progress until the new page arrives.
@@ -123,7 +128,7 @@ cargo run -- https://example.com      # interactive
 
 ## License
 
-Not yet chosen.
+[MIT](LICENSE)
 
 [`dom_smoothie`]: https://crates.io/crates/dom_smoothie
 [`htmd`]: https://crates.io/crates/htmd

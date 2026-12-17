@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout as Split, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -75,6 +79,8 @@ struct Loading {
     target: String,
     /// Replace the current page (reload) instead of adding a history entry.
     replace: bool,
+    /// `#fragment` to scroll to once the page arrives.
+    fragment: Option<String>,
 }
 
 struct LoadResult {
@@ -123,13 +129,21 @@ struct App {
     tx: Sender<LoadResult>,
     rx: Receiver<LoadResult>,
     tick: usize,
+    /// `#fragment` to scroll to after the next layout.
+    pending_anchor: Option<String>,
+    /// Where page text was last drawn, for mapping mouse clicks.
+    text_area: Rect,
     start_full: bool,
     quit: bool,
 }
 
 pub fn run(target: Option<String>, full: bool) -> Result<()> {
     let mut terminal = ratatui::init();
+    // Mouse capture gives wheel scrolling and clickable links. Most terminals
+    // still allow text selection with Shift (Option on macOS) held down.
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
     let result = App::new(target, full).run(&mut terminal);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -153,6 +167,8 @@ impl App {
             tx,
             rx,
             tick: 0,
+            pending_anchor: None,
+            text_area: Rect::default(),
             start_full: full,
             quit: false,
         };
@@ -166,6 +182,10 @@ impl App {
         while !self.quit {
             let area = terminal.size()?;
             self.relayout(text_width(area.width));
+            if let Some(fragment) = self.pending_anchor.take() {
+                self.viewport = area.height.saturating_sub(2) as usize;
+                self.jump_to_anchor(&fragment);
+            }
             terminal.draw(|f| self.draw(f))?;
 
             // Wait for input, waking regularly to animate the spinner and
@@ -173,6 +193,7 @@ impl App {
             if event::poll(TICK)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
+                    Event::Mouse(m) => self.mouse(m),
                     _ => {}
                 }
             }
@@ -241,10 +262,15 @@ impl App {
             let _ = tx.send(LoadResult { id, entry });
         });
         self.status.clear();
+        let fragment = target
+            .split_once('#')
+            .map(|(_, f)| f.to_owned())
+            .filter(|f| !f.is_empty());
         self.loading = Some(Loading {
             id,
             target,
             replace,
+            fragment,
         });
     }
 
@@ -280,6 +306,7 @@ impl App {
                 self.search = None;
                 self.status.clear();
                 self.invalidate();
+                self.pending_anchor = loading.fragment;
             }
             Err(err) => self.status = format!("Error: {err:#}"),
         }
@@ -330,9 +357,55 @@ impl App {
         }
     }
 
+    /// If `url` points into the current page (`#x`, or this page's URL plus `#x`),
+    /// return the fragment.
+    fn same_page_fragment(&self, url: &str) -> Option<String> {
+        if let Some(f) = url.strip_prefix('#') {
+            return Some(f.to_owned());
+        }
+        let (base, fragment) = url.split_once('#')?;
+        let current = self.current()?.doc.url.as_deref()?;
+        let current = current.split_once('#').map_or(current, |(b, _)| b);
+        (base == current).then(|| fragment.to_owned())
+    }
+
+    fn jump_to_anchor(&mut self, fragment: &str) {
+        let target = self
+            .current()
+            .and_then(|e| anchor_text(&e.doc.html, fragment));
+        let line = target.and_then(|t| self.layout.text.iter().position(|l| l.contains(&t)));
+        match line {
+            Some(line) => {
+                self.scroll = line.min(self.max_scroll());
+                self.status = format!("#{fragment}");
+            }
+            None => self.status = format!("Anchor #{fragment} not found on this page"),
+        }
+    }
+
+    fn mouse(&mut self, m: MouseEvent) {
+        match m.kind {
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mode = Mode::Normal;
+                let area = self.text_area;
+                if !area.contains((m.column, m.row).into()) {
+                    return;
+                }
+                let line = self.scroll + (m.row - area.y) as usize;
+                let col = (m.column - area.x) as usize;
+                if let Some(url) = self.layout.link_at(line, col).map(str::to_owned) {
+                    self.follow(&url);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn follow(&mut self, url: &str) {
-        if url.starts_with('#') {
-            self.status = "Same-page anchors aren't supported yet".into();
+        if let Some(fragment) = self.same_page_fragment(url) {
+            self.jump_to_anchor(&fragment);
         } else if url.starts_with("http://") || url.starts_with("https://") {
             self.navigate(url.to_owned());
         } else {
@@ -535,13 +608,15 @@ impl App {
             width,
             ..body
         };
+        self.text_area = text_area;
+        let query = self.search.as_deref().unwrap_or("").to_lowercase();
         let visible: Vec<Line> = self
             .layout
             .lines
             .iter()
             .skip(self.scroll)
             .take(self.viewport)
-            .cloned()
+            .map(|line| highlight(line, &query))
             .collect();
         f.render_widget(Paragraph::new(visible), text_area);
 
@@ -622,6 +697,60 @@ fn text_width(cols: u16) -> usize {
     cols.saturating_sub(4).clamp(20, MAX_WIDTH) as usize
 }
 
+/// Text to look for in the laid-out page to find anchor `fragment`: the
+/// start of the element with that `id` (or `<a name>`), or of the element
+/// right after it when the anchor itself is empty.
+fn anchor_text(html: &str, fragment: &str) -> Option<String> {
+    let doc = dom_smoothie::dom_query::Document::from(html);
+    let el = doc
+        .select("[id], a[name]")
+        .iter()
+        .find(|el| el.attr("id").or_else(|| el.attr("name")).as_deref() == Some(fragment))?;
+
+    let mut text = el.text().to_string();
+    if text.trim().is_empty() {
+        text = el.next_sibling().text().to_string();
+    }
+    // Collapse whitespace and keep a short prefix, so wrapping doesn't matter.
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet: String = words.chars().take(30).collect();
+    (!snippet.is_empty()).then_some(snippet)
+}
+
+/// Copy of `line` with case-insensitive matches of `query` (already lowercase) highlighted.
+fn highlight(line: &Line<'static>, query: &str) -> Line<'static> {
+    if query.is_empty() {
+        return line.clone();
+    }
+    let mark = Style::new().bg(Color::Yellow).fg(Color::Black);
+    let mut spans = Vec::new();
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        let lower = text.to_lowercase();
+        // Byte offsets only line up when lowercasing kept the length.
+        if lower.len() != text.len() || !lower.contains(query) {
+            spans.push(span.clone());
+            continue;
+        }
+        let mut pos = 0;
+        for (start, _) in lower.match_indices(query) {
+            if start > pos {
+                spans.push(Span::styled(text[pos..start].to_owned(), span.style));
+            }
+            let end = start + query.len();
+            spans.push(Span::styled(
+                text[start..end].to_owned(),
+                span.style.patch(mark),
+            ));
+            pos = end;
+        }
+        if pos < text.len() {
+            spans.push(Span::styled(text[pos..].to_owned(), span.style));
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
 /// Labels for `n` hints, all the same length so none is a prefix of another.
 pub fn hint_labels(n: usize) -> Vec<String> {
     let chars: Vec<char> = HINT_CHARS.chars().collect();
@@ -643,7 +772,33 @@ pub fn hint_labels(n: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::hint_labels;
+    use super::*;
+
+    #[test]
+    fn highlight_splits_matching_spans() {
+        let line = Line::from(vec![Span::raw("Rust and rust"), Span::raw(" ok")]);
+        let out = highlight(&line, "rust");
+        let parts: Vec<_> = out.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(parts, ["Rust", " and ", "rust", " ok"]);
+        assert_eq!(out.spans[0].style.bg, Some(Color::Yellow));
+        assert_eq!(out.spans[1].style.bg, None);
+    }
+
+    #[test]
+    fn anchor_text_uses_element_or_next_sibling() {
+        let html = r#"<h2 id="install">Installing   Vefr</h2>
+            <a name="usage"></a>
+            <h2>Usage and keys</h2>"#;
+        assert_eq!(
+            anchor_text(html, "install").as_deref(),
+            Some("Installing Vefr")
+        );
+        assert_eq!(
+            anchor_text(html, "usage").as_deref(),
+            Some("Usage and keys")
+        );
+        assert_eq!(anchor_text(html, "missing"), None);
+    }
 
     #[test]
     fn hint_labels_are_unique_and_prefix_free() {

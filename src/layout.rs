@@ -24,6 +24,28 @@ pub struct Layout {
     /// Plain text of each line, for searching.
     pub text: Vec<String>,
     pub links: Vec<Link>,
+    /// Every on-screen piece of every link (a link can wrap over several
+    /// lines), for mouse clicks.
+    pub areas: Vec<LinkArea>,
+}
+
+/// A clickable stretch of one line: columns `start..end` lead to `url`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkArea {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+impl Layout {
+    /// The link under a screen position, if any.
+    pub fn link_at(&self, line: usize, col: usize) -> Option<&str> {
+        self.areas
+            .iter()
+            .find(|a| a.line == line && (a.start..a.end).contains(&col))
+            .map(|a| a.url.as_str())
+    }
 }
 
 /// A run of text with one style, optionally part of link `link`.
@@ -402,6 +424,7 @@ impl Builder {
             {
                 let take = split_at_width(&word, self.width.saturating_sub(x));
                 let tail = word.split_off(take);
+                self.add_area(link, x, word.width());
                 spans.push(Span::styled(word, style));
                 self.push_line(Line::from(std::mem::take(&mut spans)));
                 prefix = rest_prefix.clone();
@@ -409,12 +432,35 @@ impl Builder {
                 x = prefix.width();
                 word = tail;
             }
+            self.add_area(link, x, word.width());
             x += word.width();
             spans.push(Span::styled(word, style));
             prev_link = link;
             line_has_word = true;
         }
         self.push_line(Line::from(spans));
+    }
+
+    /// Record that link `link` covers `width` columns from `x` on the current line,
+    /// joining it to the previous area when they're adjacent (the space between words).
+    fn add_area(&mut self, link: Option<usize>, x: usize, width: usize) {
+        let Some(id) = link else { return };
+        let line = self.out.lines.len();
+        let url = &self.link_urls[id];
+        if let Some(prev) = self.out.areas.last_mut()
+            && prev.line == line
+            && &prev.url == url
+            && prev.end + 1 >= x
+        {
+            prev.end = x + width;
+            return;
+        }
+        self.out.areas.push(LinkArea {
+            line,
+            start: x,
+            end: x + width,
+            url: url.clone(),
+        });
     }
 }
 
@@ -481,6 +527,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn link_areas_cover_every_wrapped_piece() {
+        let l = layout("aaaa bbbb cccc [dd ee ff gg](https://x.example/) zz", 20);
+        assert_eq!(plain(&l), ["aaaa bbbb cccc dd ee", "ff gg zz"]);
+        assert_eq!(l.link_at(0, 15), Some("https://x.example/"));
+        assert_eq!(l.link_at(0, 14), None);
+        assert_eq!(l.link_at(1, 4), Some("https://x.example/"));
+        assert_eq!(l.link_at(1, 5), None);
     }
 
     #[test]
