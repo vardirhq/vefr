@@ -1,5 +1,6 @@
 //! vefr — the web, without the window.
 
+mod ax;
 mod chrome;
 mod layout;
 mod links;
@@ -43,6 +44,11 @@ struct BrowseArgs {
     /// Render pages with headless Chrome/Chromium so JavaScript runs.
     #[arg(long)]
     js: bool,
+
+    /// Start in the accessibility view: the whole page as the browser's
+    /// accessibility tree, with form controls. Implies --js.
+    #[arg(long)]
+    ax: bool,
 }
 
 #[derive(Subcommand)]
@@ -94,6 +100,11 @@ struct ReadArgs {
     /// Uses $VEFR_CHROME, or chromium / google-chrome on PATH.
     #[arg(long)]
     js: bool,
+
+    /// Render the whole page from the browser's accessibility tree, showing
+    /// buttons, fields and other form controls. Implies --js.
+    #[arg(long, conflicts_with = "full")]
+    ax: bool,
 
     /// Wrap styled output at this many columns (default: terminal width, max 100).
     #[arg(short, long)]
@@ -186,6 +197,7 @@ fn browse(args: BrowseArgs) -> Result<()> {
                     json: false,
                     full: args.full,
                     js: args.js,
+                    ax: args.ax,
                     width: None,
                     base: None,
                 })
@@ -196,14 +208,17 @@ fn browse(args: BrowseArgs) -> Result<()> {
     if args.targets.iter().any(|t| t == "-") {
         anyhow::bail!("reading stdin isn't supported in interactive mode; use `vefr read -`");
     }
-    tui::run(args.targets, args.full, args.js)
+    tui::run(args.targets, args.full, args.js, args.ax)
 }
 
 fn read(args: ReadArgs) -> Result<()> {
-    let doc = source::load_with(&args.target, args.js)?;
+    let doc = source::load_with(&args.target, args.js, args.ax)?;
     let base = args.base.as_deref().or(doc.url.as_deref());
-    let page = reader::extract(&doc.html, base, !args.full)?;
-    if !args.js && chrome::looks_script_rendered(&doc.html, &page.body) {
+    let page = match &doc.ax {
+        Some(tree) => tree.page(base),
+        None => reader::extract(&doc.html, base, !args.full)?,
+    };
+    if !args.js && !args.ax && chrome::looks_script_rendered(&doc.html, &page.body) {
         eprintln!("vefr: this page seems to be built by JavaScript; try --js");
     }
     if args.json {
@@ -227,7 +242,8 @@ fn read(args: ReadArgs) -> Result<()> {
     let output = if styled {
         render::styled(&markdown, args.width)
     } else {
-        markdown
+        // Control destinations only mean something inside vefr.
+        ax::unlink_controls(&markdown)
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(output.as_bytes())?;

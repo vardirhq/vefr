@@ -12,6 +12,15 @@ pub struct Page {
     pub body: String,
 }
 
+/// The page for a loaded document: the accessibility view when the document
+/// carries the browser's accessibility tree, otherwise [`extract`].
+pub fn page(doc: &crate::source::Document, main_content: bool) -> Result<Page> {
+    match &doc.ax {
+        Some(tree) => Ok(tree.page(doc.url.as_deref())),
+        None => extract(&doc.html, doc.url.as_deref(), main_content),
+    }
+}
+
 /// Extract a page. With `main_content` set, readability picks out the article;
 /// if it can't find one, the whole document is converted instead.
 pub fn extract(html: &str, url: Option<&str>, main_content: bool) -> Result<Page> {

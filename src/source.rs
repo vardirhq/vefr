@@ -5,34 +5,38 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+#[derive(Default)]
 pub struct Document {
     pub html: String,
     /// The final URL after redirects, when the document came from the web.
     pub url: Option<String>,
+    /// The browser's accessibility tree, when the accessibility view was asked for.
+    pub ax: Option<crate::ax::Tree>,
 }
 
 const USER_AGENT: &str = concat!("vefr/", env!("CARGO_PKG_VERSION"));
 
 /// Load `target`, rendering it in headless Chromium first when `js` is set.
-pub fn load_with(target: &str, js: bool) -> Result<Document> {
-    if !js {
+/// `ax` also reads the accessibility tree (and implies `js`).
+pub fn load_with(target: &str, js: bool, ax: bool) -> Result<Document> {
+    if !js && !ax {
         return load(target);
     }
     if target == "-" {
-        bail!("--js can't read stdin; give a URL or a file");
+        bail!("--js and --ax can't read stdin; give a URL or a file");
     }
     if target.starts_with("http://") || target.starts_with("https://") {
-        return crate::chrome::render(target);
+        return crate::chrome::render(target, ax);
     }
     let path = std::path::Path::new(target);
     if path.exists() {
         let abs = std::fs::canonicalize(path).with_context(|| format!("reading {target}"))?;
-        let mut doc = crate::chrome::render(&format!("file://{}", abs.display()))?;
+        let mut doc = crate::chrome::render(&format!("file://{}", abs.display()), ax)?;
         doc.url = None; // relative links resolve as for any local file
         return Ok(doc);
     }
     if target.contains('.') && !target.contains(char::is_whitespace) {
-        return crate::chrome::render(&format!("https://{target}"));
+        return crate::chrome::render(&format!("https://{target}"), ax);
     }
     bail!("`{target}` is not a URL or an existing file")
 }
@@ -43,7 +47,10 @@ pub fn load(target: &str) -> Result<Document> {
         std::io::stdin()
             .read_to_string(&mut html)
             .context("reading HTML from stdin")?;
-        return Ok(Document { html, url: None });
+        return Ok(Document {
+            html,
+            ..Document::default()
+        });
     }
 
     if target.starts_with("http://") || target.starts_with("https://") {
@@ -52,7 +59,10 @@ pub fn load(target: &str) -> Result<Document> {
 
     if std::path::Path::new(target).exists() {
         let html = std::fs::read_to_string(target).with_context(|| format!("reading {target}"))?;
-        return Ok(Document { html, url: None });
+        return Ok(Document {
+            html,
+            ..Document::default()
+        });
     }
 
     // Bare host such as `example.com`: assume https.
@@ -122,6 +132,7 @@ fn fetch_once(url: &str) -> Result<Document> {
     Ok(Document {
         html,
         url: Some(final_url),
+        ax: None,
     })
 }
 
