@@ -14,6 +14,8 @@ use std::io::{BufRead, Write};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use crate::ax::{self, Use};
+use crate::chrome::{Action, Live};
 use crate::links::{self, LinkRef};
 use crate::source::Document;
 use crate::{reader, render, source};
@@ -37,11 +39,14 @@ with `more`. Pass urls=false to leave out the list of link URLs (following by nu
 works). `back` returns to the previous page. \
 Reader mode (default) keeps the main article; use mode \"full\" for front pages, listings \
 and navigation, or mode \"ax\" to see the page as the browser's accessibility tree, with \
-buttons, fields and other form controls. JavaScript is not run unless you pass js=true or \
+buttons, fields and other form controls, which you can use with `click`, `type` and \
+`select`. JavaScript is not run unless you pass js=true or \
 mode \"ax\" (both need Chrome or Chromium).";
 
 /// Loads a URL; the flags ask for JavaScript rendering and the accessibility tree.
 type Loader = fn(&str, bool, bool) -> Result<Document>;
+/// Uses a control of a live page: see [`crate::chrome::act`].
+type Actor = fn(&Live, i64, &Action) -> Result<Document>;
 
 /// One page in the agent's history.
 struct View {
@@ -61,6 +66,10 @@ struct View {
     ax: bool,
     /// Looks like an app shell that needs JavaScript (shown as a note).
     needs_js: bool,
+    /// Still open in the browser, so its controls can be used.
+    live: Option<Live>,
+    /// The options of drop-downs, by link number, for the link list.
+    options: std::collections::HashMap<usize, Vec<String>>,
 }
 
 /// A heading and the text up to the next heading of the same or higher level.
@@ -73,6 +82,7 @@ struct Section {
 
 pub struct Server {
     loader: Loader,
+    actor: Actor,
     history: Vec<View>,
 }
 
@@ -114,6 +124,7 @@ impl Server {
     pub fn new(loader: Loader) -> Self {
         Server {
             loader,
+            actor: crate::chrome::act,
             history: Vec::new(),
         }
     }
@@ -173,10 +184,13 @@ impl Server {
                     bail!("no link [{n}] on this page ({} links)", view.links.len());
                 };
                 if let Some(c) = crate::ax::control(&link.url) {
-                    bail!(
-                        "[{n}] is a {} on the page, not a link; using form controls isn't supported yet",
-                        crate::ax::describe(c.kind)
-                    );
+                    let what = ax::describe(c.kind);
+                    let tool = match ax::usage(c.kind) {
+                        Use::Click => "click",
+                        Use::Type => "type",
+                        Use::Choose => "select",
+                    };
+                    bail!("[{n}] is a {what}, not a link; use `{tool}`");
                 }
                 let url = link.url.clone();
                 let opts = Options::new(args, view.js, view.ax);
@@ -209,6 +223,32 @@ impl Server {
                 let label = format!("Section {n}: {}", sec.title);
                 Ok(render_part(view, start, stop, Some(label)))
             }
+            "click" => {
+                let (live, node, _) = self.control(args, None)?;
+                self.act(&live, node, &Action::Click)
+            }
+            "type" => {
+                let (live, node, _) = self.control(args, Some("type"))?;
+                let Some(text) = args.get("text").and_then(Value::as_str) else {
+                    bail!("`text` is required (use \"\" to clear the field)");
+                };
+                let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                let action = Action::Type {
+                    text: text.to_owned(),
+                    submit,
+                };
+                self.act(&live, node, &action)
+            }
+            "select" => {
+                let (live, node, _) = self.control(args, Some("select"))?;
+                let Some(option) = args.get("option").and_then(Value::as_str) else {
+                    bail!("`option` (the text of an option) is required");
+                };
+                let action = Action::Select {
+                    option: option.to_owned(),
+                };
+                self.act(&live, node, &action)
+            }
             "find" => {
                 let Some(query) = args.get("text").and_then(Value::as_str) else {
                     bail!("`text` is required");
@@ -223,11 +263,65 @@ impl Server {
         self.history.last().ok_or_else(no_page)
     }
 
+    /// The control `[n]` from `args.control` on the current page, checked
+    /// against what `tool` can do with it.
+    fn control(&self, args: &Value, tool: Option<&str>) -> Result<(Live, i64, Use)> {
+        let Some(n) = args.get("control").and_then(Value::as_u64) else {
+            bail!("`control` (a number from the page) is required");
+        };
+        let view = self.current()?;
+        let Some(link) = view.links.iter().find(|l| l.id as u64 == n) else {
+            bail!("no [{n}] on this page");
+        };
+        let Some(c) = ax::control(&link.url) else {
+            bail!("[{n}] is a link, not a form control; use `follow`");
+        };
+        let what = ax::describe(c.kind);
+        let usage = ax::usage(c.kind);
+        match (tool, usage) {
+            (Some("type"), Use::Click) => bail!("[{n}] is a {what}; use `click`"),
+            (Some("select"), Use::Click) => bail!("[{n}] is a {what}; use `click`"),
+            (Some("select"), Use::Type) => bail!("[{n}] is a {what}; use `type`"),
+            _ => {}
+        }
+        let Some(live) = view.live.clone() else {
+            bail!("this page isn't open in the browser any more; open it again with mode \"ax\"");
+        };
+        Ok((live, c.id, usage))
+    }
+
+    /// Use a control, then show the page as it is afterwards: in place of the
+    /// current page if the URL stayed the same, as a new page if it changed.
+    fn act(&mut self, live: &Live, node: i64, action: &Action) -> Result<String> {
+        let doc = (self.actor)(live, node, action)?;
+        let current = self.current()?;
+        let (old_url, urls) = (current.url.clone(), current.urls);
+        let opts = Options {
+            full: false,
+            ax: true,
+            urls,
+            js: true,
+        };
+        let view = self.view(doc, &old_url, opts)?;
+        let same = |u: &str| u.split('#').next().unwrap_or(u).to_owned();
+        if same(&view.url) == same(&old_url) {
+            self.history.pop();
+        }
+        self.history.push(view);
+        Ok(first_view(self.history.last_mut().unwrap()))
+    }
+
     fn open(&mut self, url: &str, opts: Options) -> Result<String> {
         if !url.starts_with("http") && url.starts_with(['#', '/', '.']) {
             bail!("`{url}` is relative; use `follow` with the link number");
         }
         let doc = (self.loader)(url, opts.js, opts.ax)?;
+        let view = self.view(doc, url, opts)?;
+        self.history.push(view);
+        Ok(first_view(self.history.last_mut().unwrap()))
+    }
+
+    fn view(&self, doc: Document, url: &str, opts: Options) -> Result<View> {
         let page = reader::page(&doc, !opts.full)?;
         let body = render::body(&page);
         let needs_js =
@@ -241,21 +335,32 @@ impl Server {
         text.push_str(body.trim());
         text.push('\n');
 
-        self.history.push(View {
+        let sections = sections(&text);
+        let mut options = std::collections::HashMap::new();
+        if let Some(tree) = &doc.ax {
+            for l in &links {
+                if let Some(c) = ax::control(&l.url).filter(|c| ax::usage(c.kind) == Use::Choose) {
+                    let list = tree.options(c.id);
+                    if !list.is_empty() {
+                        options.insert(l.id, list);
+                    }
+                }
+            }
+        }
+        Ok(View {
             url: doc.url.unwrap_or_else(|| url.to_owned()),
             title: page.title,
             text,
             links,
             offset: 0,
-            sections: Vec::new(),
+            sections,
             urls: opts.urls,
             js: opts.js || opts.ax,
             ax: opts.ax,
             needs_js,
-        });
-        let view = self.history.last_mut().unwrap();
-        view.sections = sections(&view.text);
-        Ok(first_view(view))
+            live: doc.live,
+            options,
+        })
     }
 }
 
@@ -394,7 +499,7 @@ fn header(view: &View) -> String {
     }
     if view.ax {
         out.push_str(
-            "Accessibility view: buttons ⟨…⟩, fields ⟦…⟧, checkboxes ☑/☐ and radio buttons ◉/○ are numbered like links. Using them isn't supported yet.\n",
+            "Accessibility view: buttons ⟨…⟩, fields ⟦…⟧, checkboxes ☑/☐ and radio buttons ◉/○ are numbered like links. Use them with `click`, `type` and `select`.\n",
         );
     } else if view.js {
         out.push_str("Rendered with JavaScript.\n");
@@ -422,7 +527,25 @@ fn links_block(view: &View, text: &str) -> String {
             out.push_str("\nLinks:\n");
         }
         match crate::ax::control(&l.url) {
-            Some(c) => out.push_str(&format!("[{}]: ({})\n", l.id, crate::ax::describe(c.kind))),
+            Some(c) => {
+                let what = ax::describe(c.kind);
+                match view.options.get(&l.id) {
+                    Some(list) => {
+                        const MAX: usize = 30;
+                        let mut shown = list
+                            .iter()
+                            .take(MAX)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        if list.len() > MAX {
+                            shown.push_str(&format!(" | … {} more", list.len() - MAX));
+                        }
+                        out.push_str(&format!("[{}]: ({what}; options: {shown})\n", l.id));
+                    }
+                    None => out.push_str(&format!("[{}]: ({what})\n", l.id)),
+                }
+            }
             None => out.push_str(&format!("[{}]: {}\n", l.id, l.url)),
         }
     }
@@ -613,6 +736,42 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "click",
+            "description": "Click form control [n] on a page opened with mode \"ax\": a button ⟨…⟩, checkbox ☐, radio button ○, tab or menu item. Returns the page afterwards (a new page if the click navigated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "control": { "type": "integer", "description": "The control's number from the page" },
+                },
+                "required": ["control"],
+            },
+        },
+        {
+            "name": "type",
+            "description": "Replace the text in field [n] ⟦…⟧ on a page opened with mode \"ax\". With submit=true, press Enter afterwards (submits most forms and search boxes). Returns the page afterwards.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "control": { "type": "integer", "description": "The field's number from the page" },
+                    "text": { "type": "string", "description": "The new text; \"\" clears the field" },
+                    "submit": { "type": "boolean", "description": "Press Enter after typing (default false)" },
+                },
+                "required": ["control", "text"],
+            },
+        },
+        {
+            "name": "select",
+            "description": "Pick an option in drop-down [n] ⟦… ▾⟧ on a page opened with mode \"ax\", by its text (exact, else the first option starting with or containing it). Returns the page afterwards; on no match, the error lists the options.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "control": { "type": "integer", "description": "The drop-down's number from the page" },
+                    "option": { "type": "string", "description": "The option's text" },
+                },
+                "required": ["control", "option"],
+            },
+        },
+        {
             "name": "back",
             "description": "Go back to the previous page and show it from the start (or its outline).",
             "inputSchema": { "type": "object", "properties": {} },
@@ -639,7 +798,7 @@ mod tests {
         Ok(Document {
             html,
             url: Some(url.to_owned()),
-            ax: None,
+            ..Document::default()
         })
     }
 
@@ -675,7 +834,12 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["open", "follow", "more", "section", "find", "back"]);
+        assert_eq!(
+            names,
+            [
+                "open", "follow", "more", "section", "find", "click", "type", "select", "back"
+            ]
+        );
         let missing = s
             .handle(&json!({"jsonrpc":"2.0","id":2,"method":"nope"}))
             .unwrap();
@@ -734,7 +898,7 @@ mod tests {
         Ok(Document {
             html,
             url: Some(url.to_owned()),
-            ax: None,
+            ..Document::default()
         })
     }
 
@@ -811,5 +975,118 @@ mod tests {
         assert!(call(&mut s, "open", json!({"url": "https://missing.example/"})).1);
         assert!(load_web("/etc/passwd", false, false).is_err());
         assert!(load_web("file:///etc/passwd", true, true).is_err());
+    }
+
+    /// A search form as the accessibility tree describes it: a field with
+    /// `query` in it, a drop-down and a button.
+    fn form_doc(url: &str, query: &str) -> Document {
+        let node = |id: &str, role: &str, name: &str, children: &[&str], backend: i64| {
+            json!({
+                "nodeId": id, "role": { "value": role }, "name": { "value": name },
+                "childIds": children, "backendDOMNodeId": backend,
+            })
+        };
+        let mut field = node("3", "textbox", "Query", &[], 30);
+        field["value"] = json!({ "value": query });
+        let mut country = node("4", "combobox", "Country", &["5", "6"], 40);
+        country["value"] = json!({ "value": "Norway" });
+        let tree = json!({ "nodes": [
+            node("1", "RootWebArea", "Search", &["2"], 10),
+            node("2", "form", "", &["3", "4", "7"], 20),
+            field,
+            country,
+            node("5", "option", "Norway", &[], 50),
+            node("6", "option", "Sweden", &[], 60),
+            node("7", "button", "Go", &[], 70),
+        ]});
+        Document {
+            url: Some(url.to_owned()),
+            ax: Some(crate::ax::Tree::from_cdp(&tree).unwrap()),
+            live: Some(Live {
+                id: 1,
+                generation: 0,
+            }),
+            ..Document::default()
+        }
+    }
+
+    fn form_loader(url: &str, _js: bool, ax: bool) -> Result<Document> {
+        assert!(ax, "forms are only usable in the accessibility view");
+        Ok(form_doc(url, ""))
+    }
+
+    /// Typing updates the page in place; clicking Go navigates.
+    fn form_actor(live: &Live, node: i64, action: &Action) -> Result<Document> {
+        assert_eq!(
+            live,
+            &Live {
+                id: 1,
+                generation: 0
+            }
+        );
+        match (node, action) {
+            (
+                30,
+                Action::Type {
+                    text,
+                    submit: false,
+                },
+            ) => Ok(form_doc("https://s.example/", text)),
+            (40, Action::Select { option }) if option == "swe" => {
+                Ok(form_doc("https://s.example/", ""))
+            }
+            (70, Action::Click) => Ok(Document {
+                html:
+                    "<html><head><title>Results</title></head><body><p>3 results</p></body></html>"
+                        .into(),
+                url: Some("https://s.example/?q=llamas".into()),
+                ..Document::default()
+            }),
+            other => bail!("unexpected action {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forms_type_select_and_click() {
+        let mut s = Server::new(form_loader);
+        s.actor = form_actor;
+        let (page, err) = call(
+            &mut s,
+            "open",
+            json!({"url": "https://s.example/", "mode": "ax"}),
+        );
+        assert!(!err, "{page}");
+        assert!(page.contains("[⟦Query⟧][1]"), "{page}");
+        assert!(page.contains("[1]: (text field)"), "{page}");
+        assert!(
+            page.contains("[2]: (drop-down; options: Norway | Sweden)"),
+            "{page}"
+        );
+        assert!(page.contains("[3]: (button)"), "{page}");
+
+        // Wrong tool for the control, and controls aren't links.
+        let (msg, err) = call(&mut s, "type", json!({"control": 3, "text": "x"}));
+        assert!(err && msg.contains("use `click`"), "{msg}");
+        let (msg, err) = call(&mut s, "follow", json!({"link": 1}));
+        assert!(err && msg.contains("use `type`"), "{msg}");
+        let (msg, err) = call(&mut s, "click", json!({"control": 9}));
+        assert!(err && msg.contains("no [9]"), "{msg}");
+
+        // Typing replaces the page in place.
+        let (page, err) = call(&mut s, "type", json!({"control": 1, "text": "llamas"}));
+        assert!(!err, "{page}");
+        assert!(page.contains("⟦Query: llamas⟧"), "{page}");
+        assert_eq!(s.history.len(), 1);
+        let (_, err) = call(&mut s, "select", json!({"control": 2, "option": "swe"}));
+        assert!(!err);
+        assert_eq!(s.history.len(), 1);
+
+        // Clicking Go navigates: a new page, and `back` returns to the form.
+        let (page, err) = call(&mut s, "click", json!({"control": 3}));
+        assert!(!err, "{page}");
+        assert!(page.contains("3 results"), "{page}");
+        assert_eq!(s.history.len(), 2);
+        let (page, _) = call(&mut s, "back", json!({}));
+        assert!(page.contains("⟦Query⟧"), "{page}");
     }
 }

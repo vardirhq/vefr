@@ -57,6 +57,7 @@ vefr                                  # start empty; press `o` to open a URL
 | `gh` / `gb`                 | Open history / bookmarks                           |
 | `J`                         | Reload the page with JavaScript on or off (headless Chrome) |
 | `A`                         | Accessibility view on or off: the whole page with buttons, fields and checkboxes |
+| `f`, then a control's hint  | In the accessibility view: click a button or checkbox, fill in a field (`Enter`; `Alt-Enter` also submits), or pick an option |
 | `r`                         | Switch between reader view and full page (no refetch) |
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
@@ -149,6 +150,9 @@ on stdin/stdout and gives an agent a small text browser:
 | `section` | Read section `n` from a long page's outline                                 |
 | `more`    | Next part of the page (parts are at most ~20,000 characters, links included) |
 | `find`    | Search the whole current page; matching lines with context                  |
+| `click`   | Click control `[n]` (button, checkbox, radio button, tab) on a page opened with `mode: "ax"` |
+| `type`    | Replace the text in field `[n]`; `submit: true` presses Enter afterwards     |
+| `select`  | Pick an option in drop-down `[n]` by its text (the link list shows the options) |
 | `back`    | Return to the previous page                                                 |
 
 Pages show links as `[text][n]` with the URLs listed once after the text, so
@@ -245,12 +249,43 @@ $ vefr read --ax github.com/login
 | Checkbox, switch            | `☑ Remember me` / `☐ Remember me` |
 | Radio button                | `◉ Small` / `○ Large`            |
 
-In the reader, controls are highlighted and get hints like links (`f`). Over
-MCP they're numbered like links and listed by kind (`[5]: (button)`).
-Clicking, typing and submitting come next (see the [roadmap](docs/ROADMAP.md));
-for now, picking a control says what it is. The view always shows the whole
-page, so `r` doesn't apply; reader mode is still the better choice for
-articles. The title bar shows `[AX]`.
+The view always shows the whole page, so `r` doesn't apply; reader mode is
+still the better choice for articles. The title bar shows `[AX]`.
+
+#### Filling in forms
+
+The page stays open in the browser, so its controls work. In the reader,
+pick a control with `f` and its hint, or click it:
+
+- **Buttons, checkboxes, radio buttons, tabs** are clicked.
+- **Fields** open a prompt with the current text. `Enter` fills the field in;
+  `Alt-Enter` fills it in and presses Enter, which submits most forms and
+  search boxes. Password fields show `•` as you type, and their values are
+  never shown on the page.
+- **Drop-downs** list their options in the prompt. Type an option, or the
+  start of one (`oo` picks Oolong).
+
+The page updates in place, or becomes a new page if the form navigated. A
+view you went back to (`H`) is out of date once the page has changed, and
+vefr says so instead of acting on the wrong page: press `R` to reload it.
+
+Over MCP, controls are numbered like links and listed by kind, drop-downs with
+their options:
+
+```text
+[4]: (search field)
+[5]: (drop-down; options: Norway | Sweden)
+[6]: (button)
+```
+
+Use them with `type` (`{"control": 4, "text": "terminal browsers", "submit": true}`),
+`select` and `click`. Each returns the page afterwards.
+
+Clicks are real mouse events at the middle of the element, and typing goes
+through the browser's text input, so pages see the same events as from a
+person. Logins don't persist between runs yet (see the
+[roadmap](docs/ROADMAP.md)), and the six most recently used live pages stay
+open; older ones are closed and need a reload.
 
 ### History and bookmarks from the shell
 

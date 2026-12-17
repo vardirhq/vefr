@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Document {
     pub html: String,
     /// The final URL after redirects, when the document came from the web.
     pub url: Option<String>,
     /// The browser's accessibility tree, when the accessibility view was asked for.
     pub ax: Option<crate::ax::Tree>,
+    /// The page is still open in the browser, so its controls can be used.
+    pub live: Option<crate::chrome::Live>,
 }
 
 const USER_AGENT: &str = concat!("vefr/", env!("CARGO_PKG_VERSION"));
@@ -132,7 +134,7 @@ fn fetch_once(url: &str) -> Result<Document> {
     Ok(Document {
         html,
         url: Some(final_url),
-        ax: None,
+        ..Document::default()
     })
 }
 

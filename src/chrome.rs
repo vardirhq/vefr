@@ -8,7 +8,13 @@
 //!
 //! One browser is started on first use and shared by everything in the
 //! process; call [`shutdown`] before exiting.
+//!
+//! Pages rendered for the accessibility view stay open as *live pages*, so
+//! their form controls can be used: [`act`] clicks, types or selects on an
+//! element by its backend DOM node id, waits for the page to react (or
+//! navigate), and returns a fresh snapshot.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -28,6 +34,33 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_millis(400);
 /// Longest we wait for the page to settle after `load`.
 const SETTLE_MAX: Duration = Duration::from_secs(5);
+/// After an action, how long to watch for a navigation starting.
+const NAVIGATION_GRACE: Duration = Duration::from_millis(500);
+/// Longest we wait for the page to settle after an action that didn't navigate.
+const ACTION_SETTLE_MAX: Duration = Duration::from_secs(3);
+/// Live pages kept open; the least recently used is closed beyond this.
+const MAX_LIVE: usize = 6;
+/// Events kept for waiting on; older ones are dropped.
+const MAX_EVENTS: usize = 1000;
+
+/// A page kept open in the browser, as of one snapshot. Each action makes a
+/// new generation, so a snapshot that's out of date can't be acted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Live {
+    pub id: u64,
+    pub generation: u64,
+}
+
+/// Something to do to an element of a live page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Click it (buttons, checkboxes, radio buttons, tabs, links).
+    Click,
+    /// Replace its text; with `submit`, press Enter afterwards.
+    Type { text: String, submit: bool },
+    /// Pick the option of a drop-down whose text best matches.
+    Select { option: String },
+}
 
 static BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
 /// The browser process, kept apart from [`BROWSER`] so a signal handler can
@@ -42,8 +75,22 @@ pub fn render(url: &str, ax: bool) -> Result<Document> {
         *slot = Some(Browser::launch()?);
     }
     let result = slot.as_mut().unwrap().render(url, ax);
-    if result.is_err() {
-        // The browser may have died; start a fresh one next time.
+    if slot.as_ref().is_some_and(|b| b.dead) {
+        // The browser died; start a fresh one next time.
+        *slot = None;
+    }
+    result
+}
+
+/// Do `action` to the element `node` (a backend DOM node id) of a live page,
+/// and return the page as it is afterwards.
+pub fn act(live: &Live, node: i64, action: &Action) -> Result<Document> {
+    let mut slot = BROWSER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(browser) = slot.as_mut() else {
+        bail!("the page is no longer open in the browser; reload it");
+    };
+    let result = browser.act(live, node, action);
+    if browser.dead {
         *slot = None;
     }
     result
@@ -85,6 +132,23 @@ pub fn find_binary() -> Option<PathBuf> {
 struct Browser {
     ws: WebSocket<TcpStream>,
     next_id: u64,
+    /// Set once the connection fails; the browser is then replaced.
+    dead: bool,
+    /// Events that arrived while waiting for something else.
+    events: VecDeque<Value>,
+    pages: Vec<LivePage>,
+    next_page: u64,
+    /// Bumped on every use of a live page, for closing the least recent.
+    clock: u64,
+}
+
+struct LivePage {
+    id: u64,
+    generation: u64,
+    target_id: String,
+    session: String,
+    frame_id: String,
+    last_used: u64,
 }
 
 impl Drop for Browser {
@@ -138,6 +202,8 @@ impl Browser {
             "--disable-extensions",
             "--disable-background-networking",
             "--mute-audio",
+            // Desktop layout: many sites hide search boxes and menus when narrow.
+            "--window-size=1280,1000",
         ])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
@@ -193,7 +259,15 @@ impl Browser {
             Ok(ws)
         };
         match connect() {
-            Ok(ws) => Ok(Browser { ws, next_id: 1 }),
+            Ok(ws) => Ok(Browser {
+                ws,
+                next_id: 1,
+                dead: false,
+                events: VecDeque::new(),
+                pages: Vec::new(),
+                next_page: 1,
+                clock: 0,
+            }),
             Err(e) => {
                 kill_child();
                 Err(e)
@@ -202,17 +276,36 @@ impl Browser {
     }
 
     fn render(&mut self, url: &str, ax: bool) -> Result<Document> {
+        self.events.clear();
         let target = self.call(None, "Target.createTarget", json!({ "url": "about:blank" }))?;
         let target_id = target["targetId"]
             .as_str()
             .context("no targetId")?
             .to_owned();
         let result = self.render_in(&target_id, url, ax);
-        let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target_id }));
-        result
+        match result {
+            Ok((doc, Some(page))) => {
+                self.keep(page);
+                Ok(doc)
+            }
+            Ok((doc, None)) => {
+                let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target_id }));
+                Ok(doc)
+            }
+            Err(e) => {
+                let _ = self.call(None, "Target.closeTarget", json!({ "targetId": target_id }));
+                Err(e)
+            }
+        }
     }
 
-    fn render_in(&mut self, target_id: &str, url: &str, ax: bool) -> Result<Document> {
+    /// Render in a new target; with `ax`, also return it as a live page to keep.
+    fn render_in(
+        &mut self,
+        target_id: &str,
+        url: &str,
+        ax: bool,
+    ) -> Result<(Document, Option<LivePage>)> {
         let attached = self.call(
             None,
             "Target.attachToTarget",
@@ -228,28 +321,58 @@ impl Browser {
         if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
             bail!("{url}: {err}");
         }
+        let frame_id = nav["frameId"].as_str().unwrap_or_default().to_owned();
 
         // Wait for the load event (or give up waiting and use what's there).
         let deadline = Instant::now() + LOAD_TIMEOUT;
         self.wait_for_event(s, "Page.loadEventFired", deadline)?;
+        self.settle(s, SETTLE_MAX)?;
 
-        // Many apps keep rendering after `load`: wait until the text stops changing.
-        let settle_deadline = Instant::now() + SETTLE_MAX;
-        let mut last = self.eval(s, "document.body ? document.body.innerText.length : 0")?;
-        while Instant::now() < settle_deadline {
+        if !ax {
+            return Ok((self.snapshot(s, url, None)?, None));
+        }
+        let page = LivePage {
+            id: self.next_page,
+            generation: 0,
+            target_id: target_id.to_owned(),
+            session: session.clone(),
+            frame_id,
+            last_used: 0,
+        };
+        self.next_page += 1;
+        let live = Live {
+            id: page.id,
+            generation: 0,
+        };
+        Ok((self.snapshot(s, url, Some(live))?, Some(page)))
+    }
+
+    /// Many apps keep rendering after `load` or after an action: wait until
+    /// the text stops changing, for at most `max`.
+    fn settle(&mut self, s: Option<&str>, max: Duration) -> Result<()> {
+        const LEN: &str = "document.body ? document.body.innerText.length : 0";
+        let deadline = Instant::now() + max;
+        let mut last = self.eval(s, LEN)?;
+        while Instant::now() < deadline {
             std::thread::sleep(SETTLE);
-            let now = self.eval(s, "document.body ? document.body.innerText.length : 0")?;
+            let now = self.eval(s, LEN)?;
             if now == last && now != json!(0) {
                 break;
             }
             last = now;
         }
+        Ok(())
+    }
 
+    /// The page as it is now. With `live`, include the accessibility tree.
+    fn snapshot(&mut self, s: Option<&str>, url: &str, live: Option<Live>) -> Result<Document> {
         let html = self.eval(s, "document.documentElement.outerHTML")?;
         let final_url = self.eval(s, "location.href")?;
-        let ax = if ax {
+        let ax = if live.is_some() {
             let tree = self.call(s, "Accessibility.getFullAXTree", json!({}))?;
-            Some(crate::ax::Tree::from_cdp(&tree)?)
+            let mut tree = crate::ax::Tree::from_cdp(&tree)?;
+            tree.set_passwords(self.password_fields(s).unwrap_or_default());
+            Some(tree)
         } else {
             None
         };
@@ -257,7 +380,247 @@ impl Browser {
             html: html.as_str().unwrap_or_default().to_owned(),
             url: Some(final_url.as_str().unwrap_or(url).to_owned()),
             ax,
+            live,
         })
+    }
+
+    /// Backend node ids of `<input type=password>` fields, which the
+    /// accessibility tree doesn't mark (it only masks their value).
+    fn password_fields(&mut self, s: Option<&str>) -> Result<HashSet<i64>> {
+        let doc = self.call(s, "DOM.getDocument", json!({ "depth": 0 }))?;
+        let found = self.call(
+            s,
+            "DOM.querySelectorAll",
+            json!({ "nodeId": doc["root"]["nodeId"], "selector": "input[type=password]" }),
+        )?;
+        let mut out = HashSet::new();
+        for id in found["nodeIds"].as_array().into_iter().flatten() {
+            let node = self.call(s, "DOM.describeNode", json!({ "nodeId": id }))?;
+            if let Some(b) = node["node"]["backendNodeId"].as_i64() {
+                out.insert(b);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keep a live page, closing the least recently used beyond [`MAX_LIVE`].
+    fn keep(&mut self, mut page: LivePage) {
+        self.clock += 1;
+        page.last_used = self.clock;
+        self.pages.push(page);
+        while self.pages.len() > MAX_LIVE {
+            let oldest = (0..self.pages.len())
+                .min_by_key(|&i| self.pages[i].last_used)
+                .unwrap();
+            let old = self.pages.remove(oldest);
+            let _ = self.call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": old.target_id }),
+            );
+        }
+    }
+
+    fn act(&mut self, live: &Live, node: i64, action: &Action) -> Result<Document> {
+        let Some(i) = self.pages.iter().position(|p| p.id == live.id) else {
+            bail!("the page is no longer open in the browser; reload it");
+        };
+        if self.pages[i].generation != live.generation {
+            bail!("the page has changed since this view of it; reload it");
+        }
+        self.clock += 1;
+        self.pages[i].last_used = self.clock;
+        let session = self.pages[i].session.clone();
+        let frame_id = self.pages[i].frame_id.clone();
+        let s = Some(session.as_str());
+        self.events.clear();
+
+        let _ = self.call(
+            s,
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": node }),
+        );
+        match action {
+            Action::Click => self.click(s, node)?,
+            Action::Type { text, submit } => self.type_text(s, node, text, *submit)?,
+            Action::Select { option } => {
+                if !self.select(s, node, option)? {
+                    // Not a native <select>: a text box with suggestions. Type.
+                    self.type_text(s, node, option, false)?;
+                }
+            }
+        }
+
+        // Did that start a navigation? Then wait for the new page.
+        let grace = Instant::now() + NAVIGATION_GRACE;
+        let navigating = self.wait_for(s, grace, |m| {
+            matches!(
+                m["method"].as_str(),
+                Some("Page.frameStartedLoading" | "Page.frameRequestedNavigation")
+            ) && m["params"]["frameId"].as_str() == Some(frame_id.as_str())
+        })?;
+        if navigating {
+            self.wait_for_event(s, "Page.loadEventFired", Instant::now() + LOAD_TIMEOUT)?;
+            self.settle(s, SETTLE_MAX)?;
+        } else {
+            self.settle(s, ACTION_SETTLE_MAX)?;
+        }
+
+        let page = &mut self.pages[i];
+        page.generation += 1;
+        let live = Live {
+            id: page.id,
+            generation: page.generation,
+        };
+        self.snapshot(s, "", Some(live))
+    }
+
+    /// A real mouse click in the middle of the element, so pages see the same
+    /// events as from a person. Falls back to `element.click()` when the
+    /// element has no box (hidden behind a styled label, for example).
+    fn click(&mut self, s: Option<&str>, node: i64) -> Result<()> {
+        let point = self
+            .call(s, "DOM.getBoxModel", json!({ "backendNodeId": node }))
+            .ok()
+            .and_then(|b| {
+                let q: Vec<f64> = b["model"]["border"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .collect();
+                (q.len() == 8).then(|| {
+                    (
+                        (q[0] + q[2] + q[4] + q[6]) / 4.0,
+                        (q[1] + q[3] + q[5] + q[7]) / 4.0,
+                    )
+                })
+            });
+        let Some((x, y)) = point else {
+            self.call_on(s, node, "function() { this.click(); }", json!([]))?;
+            return Ok(());
+        };
+        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            self.call(
+                s,
+                "Input.dispatchMouseEvent",
+                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Focus the element, select what's in it, and type over it.
+    fn type_text(&mut self, s: Option<&str>, node: i64, text: &str, submit: bool) -> Result<()> {
+        self.call_on(
+            s,
+            node,
+            "function() {
+                this.focus();
+                if (typeof this.select === 'function') this.select();
+                else if (this.isContentEditable) document.execCommand('selectAll');
+            }",
+            json!([]),
+        )?;
+        if text.is_empty() {
+            self.call_on(
+                s,
+                node,
+                "function() {
+                    if ('value' in this) this.value = '';
+                    else if (this.isContentEditable) document.execCommand('delete');
+                    this.dispatchEvent(new Event('input', { bubbles: true }));
+                }",
+                json!([]),
+            )?;
+        } else {
+            self.call(s, "Input.insertText", json!({ "text": text }))?;
+        }
+        self.call_on(
+            s,
+            node,
+            "function() { this.dispatchEvent(new Event('change', { bubbles: true })); }",
+            json!([]),
+        )?;
+        if submit {
+            for kind in ["keyDown", "keyUp"] {
+                self.call(
+                    s,
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": kind, "key": "Enter", "code": "Enter",
+                        "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+                        "text": if kind == "keyDown" { "\r" } else { "" },
+                    }),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pick an option of a native `<select>`; `false` if it isn't one.
+    fn select(&mut self, s: Option<&str>, node: i64, option: &str) -> Result<bool> {
+        let r = self.call_on(
+            s,
+            node,
+            "function(want) {
+                if (this.tagName !== 'SELECT') return null;
+                const w = want.trim().toLowerCase();
+                const opts = [...this.options];
+                const text = o => o.text.trim().toLowerCase();
+                const pick = opts.find(o => text(o) === w)
+                    || opts.find(o => o.value.toLowerCase() === w)
+                    || opts.find(o => text(o).startsWith(w))
+                    || opts.find(o => text(o).includes(w));
+                if (!pick) return { options: opts.map(o => o.text.trim()) };
+                this.value = pick.value;
+                this.dispatchEvent(new Event('input', { bubbles: true }));
+                this.dispatchEvent(new Event('change', { bubbles: true }));
+                return { chosen: pick.text.trim() };
+            }",
+            json!([{ "value": option }]),
+        )?;
+        if r.is_null() {
+            return Ok(false);
+        }
+        if let Some(options) = r["options"].as_array() {
+            let names: Vec<&str> = options.iter().filter_map(Value::as_str).collect();
+            bail!(
+                "no option matches \"{option}\"; the options are: {}",
+                names.join(", ")
+            );
+        }
+        Ok(true)
+    }
+
+    /// Call a JavaScript function with the element as `this`; returns its value.
+    fn call_on(
+        &mut self,
+        s: Option<&str>,
+        node: i64,
+        function: &str,
+        args: Value,
+    ) -> Result<Value> {
+        let resolved = self
+            .call(s, "DOM.resolveNode", json!({ "backendNodeId": node }))
+            .context("the control is no longer on the page; reload it")?;
+        let object = resolved["object"]["objectId"]
+            .as_str()
+            .context("no object for the control")?
+            .to_owned();
+        let r = self.call(
+            s,
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object,
+                "functionDeclaration": function,
+                "arguments": args,
+                "returnByValue": true,
+            }),
+        )?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            bail!("script error: {ex}");
+        }
+        Ok(r["result"]["value"].clone())
     }
 
     fn eval(&mut self, session: Option<&str>, expression: &str) -> Result<Value> {
@@ -280,9 +643,10 @@ impl Browser {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.ws
-            .send(Message::text(msg.to_string()))
-            .with_context(|| format!("sending {method}"))?;
+        if let Err(e) = self.ws.send(Message::text(msg.to_string())) {
+            self.dead = true;
+            bail!("sending {method}: {e}");
+        }
 
         let deadline = Instant::now() + LOAD_TIMEOUT;
         loop {
@@ -295,6 +659,12 @@ impl Browser {
                 }
                 return Ok(reply["result"].clone());
             }
+            if reply.get("method").is_some() {
+                if self.events.len() >= MAX_EVENTS {
+                    self.events.pop_front();
+                }
+                self.events.push_back(reply);
+            }
         }
     }
 
@@ -305,8 +675,24 @@ impl Browser {
         method: &str,
         deadline: Instant,
     ) -> Result<bool> {
+        self.wait_for(session, deadline, |m| m["method"] == json!(method))
+    }
+
+    /// Wait for an event on `session` that `matches`, looking first at events
+    /// that arrived during earlier calls. Returns `false` on timeout.
+    fn wait_for(
+        &mut self,
+        session: Option<&str>,
+        deadline: Instant,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<bool> {
+        let ours = |m: &Value| m["sessionId"].as_str() == session && matches(m);
+        if let Some(i) = self.events.iter().position(ours) {
+            self.events.drain(..=i);
+            return Ok(true);
+        }
         while let Some(msg) = self.next_message(deadline)? {
-            if msg["method"] == json!(method) && msg["sessionId"].as_str() == session {
+            if ours(&msg) {
                 return Ok(true);
             }
         }
@@ -324,7 +710,10 @@ impl Browser {
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) => {}
-                Err(e) => bail!("browser connection lost: {e}"),
+                Err(e) => {
+                    self.dead = true;
+                    bail!("browser connection lost: {e}");
+                }
             }
         }
         Ok(None)
@@ -381,5 +770,99 @@ mod tests {
         assert!(doc.html.contains("built by script"), "{}", doc.html);
         let page = doc.ax.unwrap().page(None);
         assert!(page.body.contains("built by script"), "{}", page.body);
+    }
+
+    /// The backend id of the first control of `kind` in a rendered page.
+    fn control_id(doc: &Document, kind: &str) -> i64 {
+        let body = doc.ax.as_ref().unwrap().page(None).body;
+        let at = body
+            .find(&format!("vefr:control/{kind}/"))
+            .unwrap_or_else(|| panic!("no {kind} in {body}"));
+        let rest = &body[at + "vefr:control/".len() + kind.len() + 1..];
+        rest[..rest.find(')').unwrap()].parse().unwrap()
+    }
+
+    /// Needs a real browser; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn uses_form_controls() {
+        let html = "<html><head><title>Form</title></head><body>\
+            <form><input name=q aria-label=Query>\
+            <select name=c aria-label=Country><option>Norway</option><option>Sweden</option></select>\
+            <input type=password name=p aria-label=PIN>\
+            <label><input type=checkbox name=x id=x> Extra</label>\
+            <button>Go</button><p id=out></p></form>\
+            <script>document.querySelector('[name=q]').addEventListener('input', e =>\
+              document.getElementById('out').textContent = 'echo:' + e.target.value)</script>\
+            </body></html>";
+        let path = std::env::temp_dir().join(format!("vefr-form-{}.html", std::process::id()));
+        std::fs::write(&path, html).unwrap();
+        let doc = render(&format!("file://{}", path.display()), true).unwrap();
+        let live = doc.live.clone().unwrap();
+
+        // Typing fires the page's own input handler, in place.
+        let field = control_id(&doc, "textbox");
+        let typed = Action::Type {
+            text: "llamas".into(),
+            submit: false,
+        };
+        let doc = act(&live, field, &typed).unwrap();
+        let body = doc.ax.as_ref().unwrap().page(None).body;
+        assert!(
+            body.contains("⟦Query: llamas⟧") && body.contains("echo:llamas"),
+            "{body}"
+        );
+
+        // The old snapshot is out of date now.
+        assert!(act(&live, field, &typed).is_err());
+        let live = doc.live.clone().unwrap();
+
+        let country = control_id(&doc, "combobox");
+        let pick = Action::Select {
+            option: "swe".into(),
+        };
+        let doc = act(&live, country, &pick).unwrap();
+        let live = doc.live.clone().unwrap();
+        let wrong = Action::Select {
+            option: "Peru".into(),
+        };
+        let err = act(&live, country, &wrong).unwrap_err().to_string();
+        assert!(err.contains("Norway, Sweden"), "{err}");
+
+        let pin = control_id(&doc, "password");
+        let doc = act(
+            &live,
+            pin,
+            &Action::Type {
+                text: "1234".into(),
+                submit: false,
+            },
+        )
+        .unwrap();
+        let live = doc.live.clone().unwrap();
+        let checkbox = control_id(&doc, "checkbox");
+        let doc = act(&live, checkbox, &Action::Click).unwrap();
+        let body = doc.ax.as_ref().unwrap().page(None).body;
+        assert!(
+            body.contains("⟦Country: Sweden ▾⟧") && body.contains("☑ Extra"),
+            "{body}"
+        );
+        assert!(!body.contains("1234"), "{body}");
+
+        // Enter submits the form: a navigation with the values in the URL.
+        let live = doc.live.clone().unwrap();
+        let field = control_id(&doc, "textbox");
+        let submit = Action::Type {
+            text: "tea".into(),
+            submit: true,
+        };
+        let doc = act(&live, field, &submit).unwrap();
+        shutdown();
+        let _ = std::fs::remove_file(&path);
+        let url = doc.url.unwrap();
+        assert!(
+            url.contains("q=tea") && url.contains("c=Sweden") && url.contains("x=on"),
+            "{url}"
+        );
     }
 }

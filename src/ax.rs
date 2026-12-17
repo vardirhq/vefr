@@ -35,6 +35,8 @@ const BREAK: char = '\u{E001}';
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
     nodes: Vec<Node>,
+    /// Backend ids of password fields (`<input type=password>`).
+    passwords: std::collections::HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,7 +82,28 @@ pub fn describe(kind: &str) -> &str {
         "menuitemcheckbox" => "menu checkbox",
         "menuitemradio" => "menu radio button",
         "radio" => "radio button",
+        "password" => "password field",
         other => other,
+    }
+}
+
+/// How a control is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Buttons, checkboxes, radio buttons, tabs, menu items.
+    Click,
+    /// Text fields: type into them.
+    Type,
+    /// Drop-downs and list boxes: pick an option (or type, if they're text
+    /// boxes with suggestions).
+    Choose,
+}
+
+pub fn usage(kind: &str) -> Use {
+    match kind {
+        "textbox" | "searchbox" | "spinbutton" | "password" | "slider" => Use::Type,
+        "combobox" | "listbox" => Use::Choose,
+        _ => Use::Click,
     }
 }
 
@@ -152,7 +175,54 @@ impl Tree {
                 node
             })
             .collect();
-        Ok(Tree { nodes })
+        Ok(Tree {
+            nodes,
+            passwords: Default::default(),
+        })
+    }
+
+    /// Mark these backend node ids as password fields: their controls get
+    /// the kind `password`, so values can be hidden while typing.
+    pub fn set_passwords(&mut self, ids: std::collections::HashSet<i64>) {
+        self.passwords = ids;
+    }
+
+    fn by_backend_id(&self, id: i64) -> Option<usize> {
+        self.nodes.iter().position(|n| n.backend_id == Some(id))
+    }
+
+    /// The control's name (its label).
+    pub fn label(&self, id: i64) -> Option<String> {
+        self.by_backend_id(id)
+            .map(|i| collapse(&self.nodes[i].name))
+    }
+
+    /// The control's current value; empty for password fields.
+    pub fn value(&self, id: i64) -> String {
+        match self.by_backend_id(id) {
+            Some(_) if self.passwords.contains(&id) => String::new(),
+            Some(i) => self.nodes[i].value.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// The options of a drop-down or list box, in order.
+    pub fn options(&self, id: i64) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(i) = self.by_backend_id(id) {
+            self.collect_options(i, &mut out);
+        }
+        out
+    }
+
+    fn collect_options(&self, i: usize, out: &mut Vec<String>) {
+        for &c in &self.nodes[i].children {
+            if self.nodes[c].role == "option" {
+                out.push(collapse(&self.nodes[c].name));
+            } else {
+                self.collect_options(c, out);
+            }
+        }
     }
 
     /// Render the tree as a page. The root is the first node.
@@ -451,7 +521,14 @@ impl Tree {
             text.push_str(" (disabled)");
         }
         Some(match n.backend_id {
-            Some(id) => format!("[{text}]({CONTROL_PREFIX}{}/{id})", n.role),
+            Some(id) => {
+                let kind = if self.passwords.contains(&id) {
+                    "password"
+                } else {
+                    n.role.as_str()
+                };
+                format!("[{text}]({CONTROL_PREFIX}{kind}/{id})")
+            }
             None => text,
         })
     }
@@ -754,6 +831,40 @@ mod tests {
                 id: 7
             })
         );
+    }
+
+    #[test]
+    fn values_options_and_password_fields() {
+        let mut t = tree(&[
+            ("1", "RootWebArea", "", &["2", "3"], json!(null)),
+            (
+                "2",
+                "combobox",
+                "Country",
+                &["2p"],
+                json!({ "backendDOMNodeId": 2, "value": { "value": "Norway" } }),
+            ),
+            ("2p", "MenuListPopup", "", &["2a", "2b"], json!(null)),
+            ("2a", "option", "Norway", &[], json!(null)),
+            ("2b", "option", " Sweden ", &[], json!(null)),
+            (
+                "3",
+                "textbox",
+                "PIN",
+                &[],
+                json!({ "backendDOMNodeId": 3, "value": { "value": "••••" } }),
+            ),
+        ]);
+        t.set_passwords([3].into());
+        assert_eq!(t.options(2), ["Norway", "Sweden"]);
+        assert_eq!(t.value(2), "Norway");
+        assert_eq!(t.value(3), "", "password values are never shown");
+        assert_eq!(t.label(3).as_deref(), Some("PIN"));
+        let body = t.page(None).body;
+        assert!(body.contains("(vefr:control/password/3)"), "{body}");
+        assert_eq!(usage("password"), Use::Type);
+        assert_eq!(usage("combobox"), Use::Choose);
+        assert_eq!(usage("checkbox"), Use::Click);
     }
 
     #[test]

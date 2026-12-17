@@ -15,6 +15,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::ax::{self, Use};
+use crate::chrome::{Action, Live};
 use crate::layout::{Layout, layout};
 use crate::source::Document;
 use crate::store::{self, Store};
@@ -47,6 +49,7 @@ Press `o` to open a URL, or start with `vefr <url>`.
 - `gh`: [history](vefr:history) · `gb`: [bookmarks](vefr:bookmarks)
 - `J`: reload the page with JavaScript (headless Chrome) on or off
 - `A`: accessibility view on or off: the whole page as the browser's accessibility tree, with buttons ⟨…⟩, fields ⟦…⟧ and checkboxes ☐
+- In the accessibility view, pick a control with `f` (or click it): buttons and checkboxes are clicked; fields ask for text (`Enter` fills in, `Alt-Enter` fills in and submits); drop-downs ask for an option
 - `r`: toggle reader view and full page · `R`: reload · `Esc`: cancel loading
 - `q`: quit
 ";
@@ -115,6 +118,9 @@ struct Loading {
     replace: bool,
     /// `#fragment` to scroll to once the page arrives.
     fragment: Option<String>,
+    /// Using a form control: the result replaces the page if the URL stayed
+    /// the same, and is a new page if it navigated.
+    action: bool,
 }
 
 struct LoadResult {
@@ -155,10 +161,18 @@ enum Mode {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PromptKind {
     Open,
     Search,
+    /// Filling in a form field, or choosing from a drop-down's `options`.
+    Field {
+        live: Live,
+        node: i64,
+        label: String,
+        password: bool,
+        options: Vec<String>,
+    },
 }
 
 struct App {
@@ -469,6 +483,31 @@ impl App {
             target,
             replace,
             fragment,
+            action: false,
+        });
+    }
+
+    /// Use form control `node` of the live page on a worker thread, like a load.
+    fn start_action(&mut self, live: Live, node: i64, action: Action, what: String) {
+        let id = self.next_load_id;
+        self.next_load_id += 1;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let entry = crate::chrome::act(&live, node, &action)
+                .map_err(|e| match e.to_string() {
+                    m if m.ends_with("reload it") => anyhow::anyhow!("{m} with R"),
+                    _ => e,
+                })
+                .and_then(|doc| Entry::new(doc, false, true));
+            let _ = tx.send(LoadResult { id, entry });
+        });
+        self.status.clear();
+        self.loading = Some(Loading {
+            id,
+            target: what,
+            replace: false,
+            fragment: None,
+            action: true,
         });
     }
 
@@ -511,7 +550,17 @@ impl App {
             .entry
             .as_ref()
             .is_ok_and(|e| !e.js && crate::chrome::looks_script_rendered(&e.doc.html, &e.markdown));
+        let base = |u: Option<&str>| u.map(|u| u.split('#').next().unwrap_or(u).to_owned());
+        let same_page = result.entry.as_ref().is_ok_and(|e| {
+            base(e.doc.url.as_deref()) == base(self.current().and_then(|c| c.doc.url.as_deref()))
+        });
         match result.entry {
+            Ok(mut entry) if loading.action && same_page && !self.history.is_empty() => {
+                // The page reacted in place: keep the reader where it was.
+                entry.scroll = self.scroll;
+                self.history[self.pos] = entry;
+                self.invalidate();
+            }
             Ok(mut entry) if loading.replace && !self.history.is_empty() => {
                 let (js, ax) = (entry.js, entry.ax);
                 let same_view = self.current().is_some_and(|e| e.ax == ax);
@@ -574,15 +623,79 @@ impl App {
     }
 
     /// Say what a form control is; using controls comes with forms support.
-    fn control_status(&mut self, url: &str) -> bool {
-        let Some(c) = crate::ax::control(url) else {
+    /// If `url` is a form control, use it: click it, or ask what to type or
+    /// choose. Returns whether it was a control.
+    fn use_control(&mut self, url: &str) -> bool {
+        let Some(c) = ax::control(url) else {
             return false;
         };
-        self.status = format!(
-            "That's a {}; using form controls isn't supported yet",
-            crate::ax::describe(c.kind)
-        );
+        let (node, kind) = (c.id, c.kind.to_owned());
+        let Some(entry) = self.current() else {
+            return true;
+        };
+        let Some(live) = entry.doc.live.clone() else {
+            self.status =
+                "This page isn't open in the browser any more: press R to reload it".into();
+            return true;
+        };
+        let tree = entry.doc.ax.as_ref();
+        let label = tree
+            .and_then(|t| t.label(node))
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| ax::describe(&kind).to_owned());
+        let value = tree.map(|t| t.value(node)).unwrap_or_default();
+        match ax::usage(&kind) {
+            Use::Click => self.start_action(live, node, Action::Click, format!("Clicking {label}")),
+            usage => {
+                let options = match (usage, tree) {
+                    (Use::Choose, Some(t)) => t.options(node),
+                    _ => Vec::new(),
+                };
+                let kind = PromptKind::Field {
+                    live,
+                    node,
+                    label,
+                    password: kind == "password",
+                    options,
+                };
+                self.prompt(kind, value);
+            }
+        }
         true
+    }
+
+    /// Enter in a field prompt: fill in the field (Alt-Enter also submits),
+    /// or choose the option.
+    fn submit_field(&mut self, kind: PromptKind, input: String, submit: bool) {
+        let PromptKind::Field {
+            live,
+            node,
+            label,
+            options,
+            ..
+        } = kind
+        else {
+            return;
+        };
+        if options.is_empty() {
+            let what = if submit {
+                format!("Submitting {label}")
+            } else {
+                format!("Filling in {label}")
+            };
+            self.start_action(
+                live,
+                node,
+                Action::Type {
+                    text: input,
+                    submit,
+                },
+                what,
+            );
+        } else {
+            let what = format!("Choosing {input}");
+            self.start_action(live, node, Action::Select { option: input }, what);
+        }
     }
 
     fn go(&mut self, back: bool) {
@@ -698,7 +811,7 @@ impl App {
     }
 
     fn follow(&mut self, url: &str) {
-        if self.control_status(url) {
+        if self.use_control(url) {
             return;
         }
         if let Some(fragment) = self.same_page_fragment(url) {
@@ -788,8 +901,14 @@ impl App {
                     input.pop();
                 }
                 KeyCode::Char(c) => input.push(c),
+                KeyCode::Enter if matches!(kind, PromptKind::Field { .. }) => {
+                    let (kind, input) = (kind.clone(), std::mem::take(input));
+                    self.mode = Mode::Normal;
+                    let submit = key.modifiers.contains(KeyModifiers::ALT);
+                    self.submit_field(kind, input, submit);
+                }
                 KeyCode::Enter => {
-                    let (kind, input) = (*kind, input.trim().to_owned());
+                    let (kind, input) = (kind.clone(), input.trim().to_owned());
                     self.mode = Mode::Normal;
                     if input.is_empty() {
                         return;
@@ -800,6 +919,7 @@ impl App {
                             self.search = Some(input);
                             self.find(true, true);
                         }
+                        PromptKind::Field { .. } => {}
                     }
                 }
                 _ => {}
@@ -947,7 +1067,7 @@ impl App {
     }
 
     fn follow_in_new_tab(&mut self, url: &str) {
-        if self.control_status(url) {
+        if self.use_control(url) {
             return;
         }
         if self.same_page_fragment(url).is_some() {
@@ -1147,6 +1267,35 @@ impl App {
                 kind: PromptKind::Search,
                 input,
             } => ("SEARCH", format!("/{input}█")),
+            Mode::Prompt {
+                kind:
+                    PromptKind::Field {
+                        label,
+                        password,
+                        options,
+                        ..
+                    },
+                input,
+            } => {
+                let shown = if *password {
+                    "•".repeat(input.chars().count())
+                } else {
+                    input.clone()
+                };
+                if options.is_empty() {
+                    (
+                        "FIELD",
+                        format!(
+                            "{label}: {shown}█   Enter: fill · Alt-Enter: fill and submit · Esc"
+                        ),
+                    )
+                } else {
+                    (
+                        "CHOOSE",
+                        format!("{label} ({}): {shown}█", options.join(" / ")),
+                    )
+                }
+            }
         };
         let total = self.layout.lines.len();
         let pct = if self.max_scroll() == 0 {
