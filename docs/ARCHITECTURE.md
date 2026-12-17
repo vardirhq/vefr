@@ -22,6 +22,8 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/render.rs` | Builds the Markdown document; turns laid-out lines into ANSI text for styled `vefr read`. Removes a duplicated title heading. |
 | `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
 | `src/store.rs`  | SQLite history and bookmarks (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
+| `src/links.rs`  | Numbered links: rewrites Markdown links as `[text][n]` (same URL, same number) using pulldown-cmark source offsets, and lists them. |
+| `src/mcp.rs`    | `vefr mcp`: newline-delimited JSON-RPC 2.0 over stdio (MCP). Tools `open`, `follow`, `more`, `find`, `back` over a per-session page history. |
 | `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
 
 Design choices:
@@ -62,6 +64,17 @@ Design choices:
   empty list items such as ad slots), and flattens links wrapping block
   elements, which would otherwise run their pieces together
   ("kl. 17:38Tripletex").
+- **Agents get the same pipeline as people.** `vefr mcp` and `--json` reuse
+  extraction and tidying, then number the links. Agent output puts link URLs
+  in one list after the text, so a page full of long URLs costs fewer tokens.
+  Long pages are split at line breaks into ~20,000-character parts; `find`
+  searches the whole page.
+- **The MCP server is hand-written.** It's ~150 lines over `serde_json`
+  (initialize, ping, tools/list, tools/call), with no SDK and no async
+  runtime. The page loader is injected, so tests run a full browsing session
+  against fake pages.
+- **Agents can only reach the web.** `vefr mcp` refuses anything but
+  `http(s)` URLs and bare hosts: no `file://`, no paths, no stdin.
 - **Fall back instead of failing.** If readability can't find an article, Vefr
   converts the whole page and doesn't error.
 

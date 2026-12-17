@@ -10,7 +10,8 @@ Each stage should be useful by itself.
 - [x] Meta-refresh redirects, absolute links in full mode
 - [ ] Inline image references as terminal images (Kitty / Sixel / Unicode blocks)
 - [ ] Pager when output is taller than the terminal
-- [ ] `--json` output (title, metadata, Markdown, links) for scripts and agents
+- [x] `--json` output (title, metadata, Markdown, links) for scripts and agents
+- [x] `vefr mcp`: MCP server so AI agents can browse (`open`, `follow`, `more`, `find`, `back`)
 
 ## 0.2: interactive reader (Ratatui) ✅ mostly
 

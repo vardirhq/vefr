@@ -1,6 +1,8 @@
 //! vefr — the web, without the window.
 
 mod layout;
+mod links;
+mod mcp;
 mod reader;
 mod render;
 mod source;
@@ -51,6 +53,8 @@ enum Command {
         #[arg(long)]
         clear: bool,
     },
+    /// Run an MCP server on stdin/stdout, so AI agents can browse with Vefr.
+    Mcp,
     /// List bookmarks (newest first): `when<TAB>url<TAB>title`.
     Bookmarks {
         /// Remove the bookmark for this URL instead of listing.
@@ -72,6 +76,10 @@ struct ReadArgs {
     /// Force styled terminal output, even when piped.
     #[arg(long, conflicts_with = "markdown")]
     styled: bool,
+
+    /// Print JSON: url, title, byline, site_name, markdown and numbered links.
+    #[arg(long, conflicts_with_all = ["markdown", "styled", "width"])]
+    json: bool,
 
     /// Convert the whole page instead of extracting the main content.
     #[arg(long)]
@@ -104,6 +112,7 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Read(args)) => read(args),
+        Some(Command::Mcp) => mcp::serve(),
         Some(Command::History { limit, clear }) => {
             let store = store::Store::open()?;
             if clear {
@@ -147,6 +156,7 @@ fn browse(args: BrowseArgs) -> Result<()> {
             target,
             markdown: true,
             styled: false,
+            json: false,
             full: args.full,
             width: None,
             base: None,
@@ -162,6 +172,21 @@ fn read(args: ReadArgs) -> Result<()> {
     let doc = source::load(&args.target)?;
     let base = args.base.as_deref().or(doc.url.as_deref());
     let page = reader::extract(&doc.html, base, !args.full)?;
+    if args.json {
+        let body = render::body(&page);
+        let json = serde_json::json!({
+            "url": page.url,
+            "title": page.title,
+            "byline": page.byline,
+            "site_name": page.site_name,
+            "markdown": body,
+            "links": links::collect(body),
+        });
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, &json)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let markdown = render::to_markdown(&page);
 
     let styled = args.styled || (!args.markdown && std::io::stdout().is_terminal());

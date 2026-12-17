@@ -95,6 +95,7 @@ curl -s https://example.com | vefr read - --base https://example.com
 | ----------------- | -------------------------------------------------------------------------------- |
 | `<target>`        | A URL, a bare host (`example.com`), a local HTML file, or `-` for stdin.          |
 | `-m, --markdown`  | Print Markdown. This is the default when stdout isn't a terminal.                |
+| `--json`          | Print JSON: url, title, byline, site name, Markdown and numbered links.          |
 | `--styled`        | Print styled terminal output even when piped (for example into `less -R`).       |
 | `--full`          | Skip article extraction and convert the whole page.                              |
 | `-w, --width <N>` | Wrap styled output at `N` columns. Defaults to terminal width, capped at 100.    |
@@ -102,6 +103,54 @@ curl -s https://example.com | vefr read - --base https://example.com
 
 The output starts with the page title, then a line with the byline, site name
 and source URL (when known), then the content.
+
+### For AI agents
+
+Web pages are mostly markup. Vefr hands a model just the content: a VG news
+article is 242 KB of HTML and 2.5 KB through `vefr read`.
+
+**JSON output** for scripts and tools:
+
+```sh
+vefr read --json https://example.com/post
+```
+
+```json
+{
+  "url": "https://example.com/post",
+  "title": "…", "byline": "…", "site_name": "…",
+  "markdown": "…",
+  "links": [{ "id": 1, "text": "the docs", "url": "https://…" }]
+}
+```
+
+**MCP server**: `vefr mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io)
+on stdin/stdout and gives an agent a small text browser:
+
+| Tool     | What it does                                                                 |
+| -------- | ---------------------------------------------------------------------------- |
+| `open`   | Open a URL (`mode`: `reader`, the default, or `full`) and return it as Markdown |
+| `follow` | Open link `[n]` from the current page                                        |
+| `more`   | Next part of a long page (pages come in ~20,000-character parts)             |
+| `find`   | Search the whole current page; matching lines with context                   |
+| `back`   | Return to the previous page                                                  |
+
+Pages show links as `[text][n]` with the URLs listed once after the text, so
+long URLs aren't repeated inline and the agent can follow a link by its number.
+Only `http`/`https` URLs can be opened (no local files). Agent browsing isn't
+saved to your history.
+
+Add it to Claude Code:
+
+```sh
+claude mcp add vefr -- vefr mcp
+```
+
+Or to any MCP client that takes a JSON config (Claude Desktop, …):
+
+```json
+{ "mcpServers": { "vefr": { "command": "vefr", "args": ["mcp"] } } }
+```
 
 ### History and bookmarks from the shell
 

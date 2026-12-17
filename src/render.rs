@@ -33,6 +33,11 @@ pub fn to_markdown(page: &Page) -> String {
     out
 }
 
+/// The page body as Markdown, without a heading that repeats the title.
+pub fn body(page: &Page) -> &str {
+    strip_leading_title(&page.body, &page.title)
+}
+
 fn strip_leading_title<'a>(body: &'a str, title: &str) -> &'a str {
     let title = title.trim();
     let first = body.lines().next().unwrap_or("");
