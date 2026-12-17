@@ -3,6 +3,7 @@ name = "vefr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
+license = "MIT"
 description = "The web, without the window: a terminal-first web browser."
 repository = "https://github.com/vardirhq/vefr"
 keywords = ["browser", "terminal", "tui", "readability", "markdown"]

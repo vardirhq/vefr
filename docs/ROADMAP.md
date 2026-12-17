@@ -21,9 +21,9 @@ Each stage should be useful by itself.
 - [x] Open/edit URL prompt (`o` / `O`)
 - [x] Toggle reader and full-page view without refetching
 - [x] Load pages in the background; `Esc` cancels
-- [ ] Highlight search matches
-- [ ] Same-page anchors (`#section` links)
-- [ ] Mouse: wheel scrolling and clickable links
+- [x] Highlight search matches
+- [x] Same-page anchors (`#section` links), also when opening a URL with a fragment
+- [x] Mouse: wheel scrolling and clickable links
 - [ ] Persistent history and bookmarks in SQLite
 - [ ] Tabs
 

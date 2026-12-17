@@ -38,6 +38,13 @@ Design choices:
   load in flight, so cancelling (`Esc`) or starting another load makes older
   results stale; they're dropped when they arrive. The event loop polls input
   every 80 ms to animate the spinner and collect results.
+- **Anchors are found by text.** Markdown conversion drops element ids, so to
+  follow `#x` Vefr finds the element with `id="x"` (or `<a name="x">`, or the
+  element after an empty anchor) in the stored HTML, takes the start of its
+  text, and scrolls to the first laid-out line that contains it.
+- **Links know their full extent.** `layout.rs` records every on-screen piece
+  of every link (`LinkArea`), including pieces wrapped onto later lines, so a
+  mouse click anywhere on a link follows it.
 - **History keeps the HTML.** Each history entry stores the fetched document,
   so back/forward and the reader/full toggle never refetch. `R` reloads.
 - **Fall back instead of failing.** If readability can't find an article, Vefr
