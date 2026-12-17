@@ -7,9 +7,11 @@ squeeze a graphical page into a grid of characters. It works out what a page
 *means* (its article, headings, links and forms) and shows that the way a
 terminal shows things best.
 
-> **Status: early.** Vefr has a keyboard-driven reader (`vefr <url>`) and a
-> converter that turns pages into Markdown (`vefr read <url>`). It doesn't run
-> JavaScript yet. See the [roadmap](docs/ROADMAP.md).
+> **Status: early.** Vefr has a keyboard-driven reader (`vefr <url>`), a
+> converter that turns pages into Markdown (`vefr read <url>`), and an MCP
+> server for AI agents (`vefr mcp`). Pages are fetched without JavaScript by
+> default; `--js` renders them in headless Chrome. See the
+> [roadmap](docs/ROADMAP.md).
 
 ## Install
 
@@ -52,6 +54,7 @@ vefr                                  # start empty; press `o` to open a URL
 | `/`, then `n` / `N`         | Search (matches are highlighted); next / previous  |
 | `B`                         | Bookmark this page, or remove its bookmark (★ in the title bar) |
 | `gh` / `gb`                 | Open history / bookmarks                           |
+| `J`                         | Reload the page with JavaScript on or off (headless Chrome) |
 | `r`                         | Switch between reader view and full page (no refetch) |
 | `R`                         | Reload                                             |
 | `?`                         | Show key summary                                   |
@@ -106,6 +109,7 @@ curl -s https://example.com | vefr read - --base https://example.com
 | `--json`          | Print JSON: url, title, byline, site name, Markdown and numbered links.          |
 | `--styled`        | Print styled terminal output even when piped (for example into `less -R`).       |
 | `--full`          | Skip article extraction and convert the whole page.                              |
+| `--js`            | Render the page in headless Chrome/Chromium first, so JavaScript runs.           |
 | `-w, --width <N>` | Wrap styled output at `N` columns. Defaults to terminal width, capped at 100.    |
 | `--base <URL>`    | Base URL for resolving relative links when reading a file or stdin.              |
 
@@ -137,7 +141,7 @@ on stdin/stdout and gives an agent a small text browser:
 
 | Tool     | What it does                                                                 |
 | -------- | ---------------------------------------------------------------------------- |
-| `open`    | Open a URL (`mode`: `reader`, the default, or `full`) and return it as Markdown |
+| `open`    | Open a URL (`mode`: `reader`, the default, or `full`; `js: true` to run JavaScript) and return it as Markdown |
 | `follow`  | Open link `[n]` from the current page                                       |
 | `section` | Read section `n` from a long page's outline                                 |
 | `more`    | Next part of the page (parts are at most ~20,000 characters, links included) |
@@ -179,13 +183,37 @@ checked against the page source.
 | Hidden model tokens spent        | 96,625               | 0             |
 | Total wall time                  | ~50 s                | ~4 s          |
 
-Both missed the one page that needs JavaScript. The usual tool shows the agent
+Both missed the one page that needs JavaScript. Since then, `js=true` has been
+added, and Vefr answers that question too (6/6; 4 calls, 2.6k characters,
+1.9 s). The usual tool shows the agent
 less text because a second model reads each page and summarizes it, which
 costs about 10× more tokens overall and leaves the agent with no way to check
 the summary against the page. Vefr gives the page text itself, about 12×
 faster. The first round found three Vefr problems (oversized parts, no way to
 skip to the relevant section, link-heavy listings). They were fixed before the
 second round, which cut Vefr's text from 77k to 34k characters.
+
+### Pages that need JavaScript
+
+Most pages work without JavaScript, and that's fast and light. Some pages
+(single-page apps such as crates.io) are empty until their scripts run. For
+those, Vefr can render the page in headless Chrome or Chromium:
+
+```sh
+vefr read --js https://crates.io/crates/ratatui
+vefr --js https://crates.io/crates/ratatui     # or press J on any page
+```
+
+When a page comes back as an empty shell, Vefr says so: `vefr read` prints a
+hint on stderr, the reader shows "press J", and `vefr mcp` tells the agent to
+retry with `js=true`. Pages rendered this way show `[JS]` in the title bar,
+and links you follow from them are rendered the same way.
+
+Vefr uses `$VEFR_CHROME` if set, otherwise the first of `chromium`,
+`chromium-browser`, `google-chrome`, `google-chrome-stable`, `chrome` or
+`microsoft-edge` on your `PATH` (and Chrome's usual location on macOS). The
+browser starts on first use with a temporary profile and is shut down when
+Vefr exits.
 
 ### History and bookmarks from the shell
 

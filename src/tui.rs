@@ -45,6 +45,7 @@ Press `o` to open a URL, or start with `vefr <url>`.
 - `/`: search · `n` / `N`: next / previous match
 - `B`: bookmark this page (or remove the bookmark)
 - `gh`: [history](vefr:history) · `gb`: [bookmarks](vefr:bookmarks)
+- `J`: reload the page with JavaScript (headless Chrome) on or off
 - `r`: toggle reader view and full page · `R`: reload · `Esc`: cancel loading
 - `q`: quit
 ";
@@ -53,6 +54,8 @@ Press `o` to open a URL, or start with `vefr <url>`.
 struct Entry {
     doc: Document,
     full: bool,
+    /// Rendered with headless Chromium, so JavaScript ran.
+    js: bool,
     scroll: usize,
     title: String,
     markdown: String,
@@ -61,10 +64,11 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(doc: Document, full: bool) -> Result<Self> {
+    fn new(doc: Document, full: bool, js: bool) -> Result<Self> {
         let mut entry = Entry {
             doc,
             full,
+            js,
             scroll: 0,
             title: String::new(),
             markdown: String::new(),
@@ -81,6 +85,7 @@ impl Entry {
                 url: Some(name.to_owned()),
             },
             full: false,
+            js: false,
             scroll: 0,
             title: title.to_owned(),
             markdown,
@@ -174,6 +179,8 @@ struct App {
     /// Where page text was last drawn, for mapping mouse clicks.
     text_area: Rect,
     start_full: bool,
+    /// Render with JavaScript by default (`--js`).
+    start_js: bool,
     quit: bool,
     /// History and bookmarks; `None` if the database couldn't be opened.
     store: Option<Store>,
@@ -186,7 +193,7 @@ struct App {
     tab_bar_row: Option<u16>,
 }
 
-pub fn run(targets: Vec<String>, full: bool) -> Result<()> {
+pub fn run(targets: Vec<String>, full: bool, js: bool) -> Result<()> {
     let mut terminal = ratatui::init();
     // Mouse capture gives wheel scrolling and clickable links. Most terminals
     // still allow text selection with Shift (Option on macOS) held down.
@@ -199,6 +206,7 @@ pub fn run(targets: Vec<String>, full: bool) -> Result<()> {
         ),
     };
     let mut app = App::new(store, full);
+    app.start_js = js;
     if let Some(msg) = store_error {
         app.status = msg;
     }
@@ -206,6 +214,7 @@ pub fn run(targets: Vec<String>, full: bool) -> Result<()> {
     let result = app.run(&mut terminal);
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
+    crate::chrome::shutdown();
     result
 }
 
@@ -231,6 +240,7 @@ impl App {
             pending_anchor: None,
             text_area: Rect::default(),
             start_full: full,
+            start_js: false,
             quit: false,
             store,
             tabs: vec![TabState::default()],
@@ -416,13 +426,23 @@ impl App {
     /// Fetch and extract `target` on a worker thread. Any load already in
     /// flight is superseded: its result will be ignored.
     fn start_load(&mut self, target: String, replace: bool) {
+        self.start_load_js(target, replace, None);
+    }
+
+    /// Start a load; `js` overrides whether to render with JavaScript (by
+    /// default the current page's setting carries over).
+    fn start_load_js(&mut self, target: String, replace: bool, js: Option<bool>) {
         let id = self.next_load_id;
         self.next_load_id += 1;
-        let full = self.current().map_or(self.start_full, |e| e.full);
+        let (full, current_js) = self
+            .current()
+            .filter(|e| !e.internal)
+            .map_or((self.start_full, self.start_js), |e| (e.full, e.js));
+        let js = js.unwrap_or(current_js);
         let tx = self.tx.clone();
         let t = target.clone();
         std::thread::spawn(move || {
-            let entry = source::load(&t).and_then(|doc| Entry::new(doc, full));
+            let entry = source::load_with(&t, js).and_then(|doc| Entry::new(doc, full, js));
             // The receiver is gone only if the app has quit.
             let _ = tx.send(LoadResult { id, entry });
         });
@@ -474,11 +494,21 @@ impl App {
         let Some(loading) = self.loading.take() else {
             return;
         };
+        let needs_js = result
+            .entry
+            .as_ref()
+            .is_ok_and(|e| !e.js && crate::chrome::looks_script_rendered(&e.doc.html, &e.markdown));
         match result.entry {
             Ok(mut entry) if loading.replace && !self.history.is_empty() => {
+                let js = entry.js;
                 entry.scroll = self.scroll;
                 self.history[self.pos] = entry;
-                self.status = "Reloaded".into();
+                self.status = if js {
+                    "Reloaded with JavaScript"
+                } else {
+                    "Reloaded"
+                }
+                .into();
                 self.invalidate();
             }
             Ok(entry) => {
@@ -494,6 +524,22 @@ impl App {
             }
             Err(err) => self.status = format!("Error: {err:#}"),
         }
+        if needs_js && (self.status.is_empty() || self.status == "Reloaded") {
+            self.status = "This page seems to be built by JavaScript: press J to render it".into();
+        }
+    }
+
+    /// Reload the current page with JavaScript switched on or off (`J`).
+    fn toggle_js(&mut self) {
+        let Some(entry) = self.current().filter(|e| !e.internal) else {
+            self.status = "Nothing to render".into();
+            return;
+        };
+        let (Some(url), js) = (entry.doc.url.clone(), !entry.js) else {
+            self.status = "Only web pages can be rendered with JavaScript".into();
+            return;
+        };
+        self.start_load_js(url, true, Some(js));
     }
 
     fn go(&mut self, back: bool) {
@@ -760,6 +806,7 @@ impl App {
             KeyCode::Char('n') => self.find(true, false),
             KeyCode::Char('N') => self.find(false, false),
             KeyCode::Char('r') => self.toggle_full(),
+            KeyCode::Char('J') => self.toggle_js(),
             KeyCode::Char('R') => self.reload(),
             KeyCode::Char('?') => {
                 self.status =
@@ -960,6 +1007,11 @@ impl App {
         let (title, url) = match self.current() {
             Some(e) => {
                 let star = if self.is_bookmarked() { "★ " } else { "" };
+                let star = if e.js {
+                    format!("{star}[JS] ")
+                } else {
+                    star.to_owned()
+                };
                 (
                     format!("{star}{}", e.title),
                     e.doc.url.clone().unwrap_or_default(),

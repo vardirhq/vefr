@@ -88,16 +88,27 @@ Design choices:
 - **Fall back instead of failing.** If readability can't find an article, Vefr
   converts the whole page and doesn't error.
 
-## Planned: two engines
+## Two engines
 
 A full headless browser costs hundreds of MB per instance, and most reading
 doesn't need one. So Vefr will keep two paths:
 
 - **Light path** (today): plain HTTP and HTML parsing, no JavaScript. Fast and
   small. Enough for docs, articles, blogs and forums.
-- **Heavy path** (planned): headless Chromium driven over the Chrome DevTools
-  Protocol (CDP). Used when a page needs JavaScript, either detected or on a
-  keypress.
+- **Heavy path** (`--js`, `J`, `js=true`): headless Chrome/Chromium driven
+  over the Chrome DevTools Protocol by `src/chrome.rs`, a small CDP client
+  over a blocking websocket (`tungstenite`), with no async runtime and no
+  automation framework. One browser is launched on first use
+  (`--remote-debugging-port=0`, temporary profile, `--no-sandbox` only when
+  running as root) and shared. Each page gets its own target: navigate, wait
+  for `load`, then wait until `innerText` stops changing (up to 5 s), take
+  `outerHTML`, and close the target. The HTML then goes through the same
+  extraction and tidying as the light path. `chrome::shutdown()` runs on
+  every exit path, so no browser processes are left behind.
+- **Detection, not auto-switching.** When the light path returns almost no
+  text from a page that has scripts (`looks_script_rendered`), Vefr says so
+  instead of silently starting a browser: the user or agent decides whether
+  it's worth the cost.
 
 ## Planned: render the accessibility tree, not the DOM
 
