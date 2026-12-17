@@ -37,7 +37,15 @@ Each stage should be useful by itself.
 - [x] Cookies and persistent sessions (stay logged in: `vefr logins`, `--private`, `vefr mcp --logins`)
 - [x] Detect when a page needs JavaScript and suggest the heavy path
 
+## Releases
+
+- [x] v0.3.0: binaries for Linux, macOS and Windows from a tag, crates.io,
+  `cargo binstall`, a Homebrew formula ([RELEASING.md](RELEASING.md))
+- [ ] A second benchmark: interactive tasks (search, forms, multi-step flows)
+
 ## Later, maybe
+
+- Send saved cookies on the fast path too (logins without `--js`)
 
 - Command palette (`:`)
 - Pipe the selection or page into a shell command

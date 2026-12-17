@@ -1,13 +1,16 @@
 [package]
 name = "vefr"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "The web, without the window: a terminal-first web browser."
 repository = "https://github.com/vardirhq/vefr"
+homepage = "https://github.com/vardirhq/vefr"
+readme = "README.md"
 keywords = ["browser", "terminal", "tui", "readability", "markdown"]
-categories = ["command-line-utilities"]
+categories = ["command-line-utilities", "web-programming"]
+include = ["src/**/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -25,3 +28,18 @@ serde_json = "1.0.157"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 unicode-width = "0.2.3"
 url = "2.5.9"
+
+[profile.release]
+# Smaller, faster release binaries (about half the size).
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# `cargo binstall vefr` downloads the release archive instead of compiling.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/vefr-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "vefr-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

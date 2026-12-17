@@ -117,8 +117,8 @@ pub fn shutdown() {
     *slot = None;
 }
 
-/// Find a Chrome or Chromium binary: `$VEFR_CHROME`, then common names on
-/// `PATH`, then the usual macOS install location.
+/// Find a Chrome, Chromium or Edge binary: `$VEFR_CHROME`, then common
+/// names on `PATH`, then the usual install locations on macOS and Windows.
 pub fn find_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("VEFR_CHROME") {
         return Some(PathBuf::from(path));
@@ -131,17 +131,39 @@ pub fn find_binary() -> Option<PathBuf> {
         "chrome",
         "microsoft-edge",
     ];
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for name in NAMES {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    let exe = std::env::consts::EXE_SUFFIX;
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in NAMES.iter().chain(&["msedge"]) {
+                let candidate = dir.join(format!("{name}{exe}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
-    let mac = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-    mac.is_file().then_some(mac)
+    install_locations().into_iter().find(|p| p.is_file())
+}
+
+/// Where browsers install themselves outside `PATH`.
+fn install_locations() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    // Windows: per-machine and per-user installs.
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+            out.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            out.push(base.join(r"Chromium\Application\chrome.exe"));
+            out.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+        }
+    }
+    out
 }
 
 struct Browser {
@@ -849,7 +871,24 @@ pub fn looks_script_rendered(html: &str, body_markdown: &str) -> bool {
         .split_whitespace()
         .map(str::len)
         .sum::<usize>();
-    text_len < 200 && html.contains("<script")
+    if text_len >= 200 || !html.contains("<script") {
+        return false;
+    }
+    // A tiny page with an analytics script isn't an app: look for a sign of
+    // one (a mount point, a <noscript> notice, or more markup than a page
+    // with this little text needs).
+    let lower = html.to_ascii_lowercase();
+    let mount = [
+        "id=\"app\"",
+        "id=\"root\"",
+        "id=\"__next\"",
+        "id=\"__nuxt\"",
+        "id=app",
+        "id=root",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    mount || lower.contains("<noscript") || html.len() > 1500
 }
 
 #[cfg(test)]
@@ -884,6 +923,18 @@ mod tests {
         assert!(!looks_script_rendered("<p>plain</p>", ""));
         let words = "word ".repeat(100);
         assert!(!looks_script_rendered(shell, &words));
+        // example.com: a few lines of text and one small analytics script.
+        let tiny = "<html><head><title>Example Domain</title><script src=/s.js></script></head>\
+                    <body><h1>Example Domain</h1><p>For use in examples.</p></body></html>";
+        assert!(!looks_script_rendered(
+            tiny,
+            "Example Domain For use in examples."
+        ));
+        let bundle = format!(
+            "<html><head>{}</head><body></body></html>",
+            "<script src=/x.js></script>".repeat(60)
+        );
+        assert!(looks_script_rendered(&bundle, ""));
     }
 
     /// Needs a real browser; run with `cargo test -- --ignored`.

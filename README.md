@@ -11,23 +11,35 @@ terminal shows things best.
 > converter that turns pages into Markdown (`vefr read <url>`), and an MCP
 > server for AI agents (`vefr mcp`). Pages are fetched without JavaScript by
 > default; `--js` renders them in headless Chrome, and `--ax` shows a page as
-the browser's accessibility tree, form controls included. See the
+> the browser's accessibility tree, form controls included. See the
 > [roadmap](docs/ROADMAP.md).
 
 ## Install
 
-Needs a recent stable Rust toolchain (Rust 1.88 or newer).
+**Prebuilt binaries** for Linux (x86_64, arm64; static, no dependencies),
+macOS (Intel, Apple silicon) and Windows (x86_64) are on the
+[releases page](https://github.com/vardirhq/vefr/releases). Unpack the archive
+and put `vefr` on your `PATH`.
+
+**Homebrew** (macOS and Linux):
 
 ```sh
-cargo install --git https://github.com/vardirhq/vefr
+brew install vardirhq/tap/vefr
 ```
 
-Or from a checkout:
+**Cargo:**
 
 ```sh
-cargo build --release
-./target/release/vefr --help
+cargo binstall vefr    # downloads the release binary
+cargo install vefr     # builds from source (Rust 1.88 or newer)
 ```
+
+Or build from a checkout with `cargo build --release`.
+
+Pages that need JavaScript (`--js`, `--ax`, forms, logins) also need Chrome,
+Chromium or Edge. Vefr finds them on your `PATH` and in the usual install
+locations on macOS and Windows; set `VEFR_CHROME` to use another one.
+Everything else works without a browser.
 
 ## Usage
 
@@ -368,7 +380,11 @@ cargo test
 cargo clippy
 cargo run -- read https://example.com
 cargo run -- https://example.com      # interactive
+cargo test -- --ignored               # tests that need Chrome or Chromium
 ```
+
+Releases are built by GitHub Actions from a version tag; see
+[docs/RELEASING.md](docs/RELEASING.md) and the [changelog](CHANGELOG.md).
 
 ## License
 
