@@ -7,7 +7,7 @@ Both commands share one pipeline and differ only at the end:
 ```
 target ──► source::load ──► reader::extract ──► render::to_markdown ──► stdout
            (URL/file/stdin)  (readability or      (title, meta line,     (Markdown, or
-                              whole-page cleanup)  body)                  termimad-styled)
+                              whole-page cleanup)  body)                  ANSI-styled lines)
                                                          │
                                                          └──► layout::layout ──► tui (Ratatui)
                                                               (wrapped lines +    `vefr [url]`
@@ -19,7 +19,7 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/main.rs`   | CLI (clap). Chooses Markdown or styled output, depending on flags and whether stdout is a terminal. |
 | `src/source.rs` | Loads HTML: `reqwest` (rustls, gzip/brotli, charset detection), files, stdin. Follows `<meta refresh>` up to 5 hops. |
 | `src/reader.rs` | `extract()` produces a `Page`. Reader mode uses `dom_smoothie`. Full mode removes `<head>`, scripts and empty links, and makes links absolute. |
-| `src/render.rs` | Builds the Markdown document and prints it styled. Removes a duplicated title heading.              |
+| `src/render.rs` | Builds the Markdown document; turns laid-out lines into ANSI text for styled `vefr read`. Removes a duplicated title heading. |
 | `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
 | `src/store.rs`  | SQLite history and bookmarks (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
 | `src/tui.rs`    | The interactive reader: history, scrolling, link hints, prompts, search, reader/full toggle.        |
@@ -54,6 +54,14 @@ Design choices:
   fails, the reader shows why in the status bar and carries on without it.
 - **History keeps the HTML.** Each history entry stores the fetched document,
   so back/forward and the reader/full toggle never refetch. `R` reloads.
+- **One renderer.** Styled `vefr read` output and the interactive reader use
+  the same layout, so they look the same.
+- **Tidy before converting.** `reader::tidy` runs on the HTML of both views:
+  it drops what a browser wouldn't show (hidden elements, dialogs, SVG icons,
+  images without alt text) and what would come out as noise (empty links,
+  empty list items such as ad slots), and flattens links wrapping block
+  elements, which would otherwise run their pieces together
+  ("kl. 17:38Tripletex").
 - **Fall back instead of failing.** If readability can't find an article, Vefr
   converts the whole page and doesn't error.
 

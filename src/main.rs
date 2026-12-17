@@ -7,7 +7,7 @@ mod source;
 mod store;
 mod tui;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -88,6 +88,14 @@ struct ReadArgs {
 
 fn main() {
     if let Err(err) = run(Cli::parse()) {
+        // `vefr read url | head` closes the pipe early; that's not an error.
+        let broken_pipe = err.chain().any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+        });
+        if broken_pipe {
+            std::process::exit(0);
+        }
         eprintln!("vefr: {err:#}");
         std::process::exit(1);
     }
@@ -157,10 +165,13 @@ fn read(args: ReadArgs) -> Result<()> {
     let markdown = render::to_markdown(&page);
 
     let styled = args.styled || (!args.markdown && std::io::stdout().is_terminal());
-    if styled {
-        render::print_styled(&markdown, args.width);
+    let output = if styled {
+        render::styled(&markdown, args.width)
     } else {
-        print!("{markdown}");
-    }
+        markdown
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(output.as_bytes())?;
+    stdout.flush()?;
     Ok(())
 }
