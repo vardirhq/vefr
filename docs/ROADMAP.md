@@ -41,7 +41,8 @@ Each stage should be useful by itself.
 
 - [x] v0.3.0: binaries for Linux, macOS and Windows from a tag, crates.io,
   `cargo binstall`, a Homebrew formula ([RELEASING.md](RELEASING.md))
-- [ ] A second benchmark: interactive tasks (search, forms, multi-step flows)
+- [x] A second benchmark: interactive tasks (search, forms, multi-step flows)
+  ([write-up](benchmarks/2026-12-interactive-tasks.md))
 
 ## Later, maybe
 

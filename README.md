@@ -217,6 +217,14 @@ faster. The first round found three Vefr problems (oversized parts, no way to
 skip to the relevant section, link-heavy listings). They were fixed before the
 second round, which cut Vefr's text from 77k to 34k characters.
 
+A second round tested doing things: site searches, a login, "Load more", a
+two-step order form. Vefr typed and clicked its way through all six (6/6,
+19 s in total). The usual tool can't type or click, so it went around the
+pages instead, through APIs and hand-made `curl` requests (6/6, 37 s and
+82k hidden tokens on the public pages). On the benchmark's simple local
+forms, `curl` used less text. The bugs Vefr hit there are fixed.
+[Write-up](docs/benchmarks/2026-12-interactive-tasks.md).
+
 ### Pages that need JavaScript
 
 Most pages work without JavaScript, and that's fast and light. Some pages

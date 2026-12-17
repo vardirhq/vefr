@@ -3,6 +3,9 @@
 *17 December 2026. Subject: Claude (Claude Code, cloud session). Vefr at the
 `vefr mcp` merge (round 1) and with outlines and size-capped parts (round 2).*
 
+Round 2, with interactive tasks (searches, logins, forms), is in
+[2026-12-interactive-tasks.md](2026-12-interactive-tasks.md).
+
 ## Question
 
 When an AI agent needs something from a web page, is it better off with its

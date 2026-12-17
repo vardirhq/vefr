@@ -7,6 +7,17 @@ change behaviour).
 
 ## [Unreleased]
 
+### Fixed
+
+- Typing into a search that only changes the URL (`history.pushState`, as in
+  rustdoc) no longer waits 20 s for a page load that never comes.
+- Accessibility view: links placed straight inside a list (rustdoc's search
+  results) are list items with working links, not plain text.
+- Accessibility view: numbers in table cells and headings no longer get a
+  stray backslash (`2\.9.3`).
+- MCP `find` also matches text inside links (`fn wrap` in `fn [wrap][20]`).
+- MCP `follow` keeps the current page's `urls` setting.
+
 ## [0.3.0] - 2026-12-17
 
 The heavy path: pages that need JavaScript, forms, and logins, through
