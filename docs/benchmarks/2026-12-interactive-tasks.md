@@ -3,6 +3,10 @@
 *17 December 2026. Subject: Claude (Claude Code, cloud session). Vefr v0.3.0,
 plus a re-run of one task after the bugs it found were fixed.*
 
+"v0.3.0" below means the build first tagged v0.3.0, at commit `31e7154`.
+The tag was later moved to include the fixes, so the v0.3.0 on crates.io and
+GitHub Releases is the fixed build.
+
 [Round 1](2026-12-agent-browsing.md) asked questions about pages. This round
 asks the agent to *do* things: use a site's search, sign in, press "Load
 more", and fill in a two-step order form.
