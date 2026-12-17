@@ -173,7 +173,7 @@ impl Server {
                 let Some(url) = args.get("url").and_then(Value::as_str) else {
                     bail!("`url` is required");
                 };
-                self.open(url, Options::new(args, false, false))
+                self.open(url, Options::new(args, false, false, true))
             }
             "follow" => {
                 let Some(n) = args.get("link").and_then(Value::as_u64) else {
@@ -193,7 +193,7 @@ impl Server {
                     bail!("[{n}] is a {what}, not a link; use `{tool}`");
                 }
                 let url = link.url.clone();
-                let opts = Options::new(args, view.js, view.ax);
+                let opts = Options::new(args, view.js, view.ax, view.urls);
                 self.open(&url, opts)
             }
             "back" => {
@@ -373,14 +373,17 @@ struct Options {
 }
 
 impl Options {
-    /// Read options from tool arguments; without `js` or `mode`, the
+    /// Read options from tool arguments; without `js`, `mode` or `urls`, the
     /// defaults apply (the current page's settings, for `follow`).
-    fn new(args: &Value, default_js: bool, default_ax: bool) -> Self {
+    fn new(args: &Value, default_js: bool, default_ax: bool, default_urls: bool) -> Self {
         let mode = args.get("mode").and_then(Value::as_str);
         Options {
             full: mode == Some("full"),
             ax: mode.map_or(default_ax, |m| m == "ax"),
-            urls: args.get("urls").and_then(Value::as_bool).unwrap_or(true),
+            urls: args
+                .get("urls")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_urls),
             js: args
                 .get("js")
                 .and_then(Value::as_bool)
@@ -583,7 +586,7 @@ fn sections(text: &str) -> Vec<Section> {
     found
 }
 
-/// Heading text without link syntax: `[Install][3] now` → `Install now`.
+/// Text without link syntax: `[Install][3] now` → `Install now`.
 fn plain_heading(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -626,13 +629,17 @@ fn chunk_end(text: &str, start: usize, stop: usize, max: usize) -> usize {
     }
 }
 
-/// Lines of the page containing `query` (case-insensitive), with one line of
-/// context on each side.
+/// Lines of the page containing `query` (case-insensitive, in the Markdown or
+/// in the text without link syntax), with one line of context on each side.
 fn find(view: &View, query: &str) -> String {
     let q = query.to_lowercase();
     let lines: Vec<&str> = view.text.lines().collect();
     let hits: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].to_lowercase().contains(&q))
+        .filter(|&i| {
+            // Match the text as shown, too: "fn wrap" in `fn [wrap][37](self)`.
+            let line = lines[i].to_lowercase();
+            line.contains(&q) || plain_heading(&line).contains(&q)
+        })
         .collect();
     if hits.is_empty() {
         return format!("No matches for \"{query}\" on {}", view.url);
@@ -957,6 +964,8 @@ mod tests {
         assert!(page.contains("[page B][1]") && !page.contains("[1]: https://a.example/b"));
         let (b, _) = call(&mut s, "follow", json!({"link": 1}));
         assert!(b.contains("This is B."));
+        // `follow` keeps the setting.
+        assert!(b.contains("urls=false"), "{b}");
     }
 
     #[test]
@@ -966,6 +975,14 @@ mod tests {
             "Standalone installers"
         );
         assert_eq!(plain_heading("Use [rustup][3] or not"), "Use rustup or not");
+    }
+
+    #[test]
+    fn find_matches_text_inside_links() {
+        let mut s = Server::new(fake);
+        call(&mut s, "open", json!({"url": "https://a.example/"}));
+        let (hits, _) = call(&mut s, "find", json!({"text": "to page b"}));
+        assert!(hits.starts_with("1 match"), "{hits}");
     }
 
     #[test]

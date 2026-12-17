@@ -264,7 +264,10 @@ impl Tree {
                 Item::Inline(s) => s.replace(BREAK, " "),
                 Item::Text(raw) => escape(&raw),
                 Item::Control { markdown, .. } => format!(" {markdown} "),
-                Item::Block(blocks) => format!(" {} ", blocks.join(" ")),
+                Item::Block(blocks) => {
+                    let blocks: Vec<_> = blocks.iter().map(|b| unmark(b)).collect();
+                    format!(" {} ", blocks.join(" "))
+                }
             })
             .collect();
         collapse(&parts.concat())
@@ -375,8 +378,14 @@ impl Tree {
                 out.extend(self.list_items(c));
             } else if n.role == "listitem" {
                 out.extend(self.list_item(c));
-            } else {
+            } else if n.role == "list" {
                 out.extend(self.block(c));
+            } else {
+                // Anything else directly in a list (rustdoc's search results
+                // are bare links) is an item too.
+                let mut items = Vec::new();
+                self.item(c, &mut items);
+                out.extend(format_item("-", &group(items)));
             }
         }
         out
@@ -391,24 +400,7 @@ impl Tree {
             .map(|n| n.name.trim().to_owned())
             .filter(|m| m.ends_with('.') && m[..m.len() - 1].chars().all(|c| c.is_ascii_digit()))
             .unwrap_or_else(|| "-".into());
-        let blocks = self.flow(id);
-        if blocks.is_empty() {
-            return None;
-        }
-        let pad = " ".repeat(marker.len() + 1);
-        let mut out = String::new();
-        for (i, line) in blocks.join("\n").lines().enumerate() {
-            if i == 0 {
-                out.push_str(&format!("{marker} {line}"));
-            } else {
-                out.push('\n');
-                if !line.is_empty() {
-                    out.push_str(&pad);
-                    out.push_str(line);
-                }
-            }
-        }
-        Some(out)
+        format_item(&marker, &self.flow(id))
     }
 
     fn table(&self, id: usize) -> Vec<String> {
@@ -656,6 +648,42 @@ fn flush(para: &mut Para, out: &mut Vec<String>) {
     out.push(text);
 }
 
+/// A list item: `marker` before the first line, the rest indented under it.
+fn format_item(marker: &str, blocks: &[String]) -> Option<String> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let pad = " ".repeat(marker.len() + 1);
+    let mut out = String::new();
+    for (i, line) in blocks.join("\n").lines().enumerate() {
+        if i == 0 {
+            out.push_str(&format!("{marker} {line}"));
+        } else {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(&pad);
+                out.push_str(line);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A paragraph without the backslash [`flush`] put in front of a block
+/// marker, for use inside a line (a table cell, a heading), where "2.9.3"
+/// can't start a list.
+fn unmark(block: &str) -> std::borrow::Cow<'_, str> {
+    let at = block.chars().take_while(char::is_ascii_digit).count();
+    if block[at..].starts_with('\\') {
+        let mut plain = block.to_owned();
+        plain.remove(at);
+        if block_marker(&plain) == Some(at) {
+            return plain.into();
+        }
+    }
+    block.into()
+}
+
 /// Where to put a backslash so Markdown doesn't read the start of `text` as
 /// a heading, list item, quote or rule.
 fn block_marker(text: &str) -> Option<usize> {
@@ -882,6 +910,39 @@ mod tests {
             ("4at", "StaticText", "a", &[], json!(null)),
         ]);
         assert_eq!(t.page(None).body, "| K | V\\|W |\n| --- | --- |\n| a |  |");
+    }
+
+    #[test]
+    fn table_cells_keep_numbers_unescaped() {
+        let t = tree(&[
+            ("1", "RootWebArea", "", &["2"], json!(null)),
+            ("2", "table", "", &["3"], json!(null)),
+            ("3", "row", "", &["3a"], json!(null)),
+            ("3a", "cell", "", &["3p"], json!(null)),
+            ("3p", "paragraph", "", &["3t"], json!(null)),
+            ("3t", "StaticText", "2.9.3", &[], json!(null)),
+        ]);
+        assert_eq!(t.page(None).body, "| 2.9.3 |\n| --- |");
+        assert_eq!(unmark("1\\. One"), "1. One");
+        assert_eq!(unmark("\\# Hi"), "# Hi");
+        assert_eq!(unmark("a\\.b"), "a\\.b");
+    }
+
+    #[test]
+    fn links_directly_in_a_list_are_items() {
+        let url = |u: &str| props(json!([{ "name": "url", "value": { "value": u } }]));
+        let t = tree(&[
+            ("1", "RootWebArea", "", &["2"], json!(null)),
+            ("2", "list", "", &["3", "4"], json!(null)),
+            ("3", "link", "First", &["3t"], url("https://x.example/1")),
+            ("3t", "StaticText", "First", &[], json!(null)),
+            ("4", "link", "Second", &["4t"], url("https://x.example/2")),
+            ("4t", "StaticText", "Second", &[], json!(null)),
+        ]);
+        assert_eq!(
+            t.page(None).body,
+            "- [First](https://x.example/1)\n- [Second](https://x.example/2)"
+        );
     }
 
     #[test]

@@ -565,7 +565,18 @@ impl Browser {
             ) && m["params"]["frameId"].as_str() == Some(frame_id.as_str())
         })?;
         if navigating {
-            self.wait_for_event(s, "Page.loadEventFired", Instant::now() + LOAD_TIMEOUT)?;
+            // A same-document change (history.pushState, as in rustdoc's
+            // search) also "starts loading" but never fires `load`: stop at
+            // whichever comes first.
+            self.wait_for(s, Instant::now() + LOAD_TIMEOUT, |m| {
+                match m["method"].as_str() {
+                    Some("Page.loadEventFired") => true,
+                    Some("Page.frameStoppedLoading") => {
+                        m["params"]["frameId"].as_str() == Some(frame_id.as_str())
+                    }
+                    _ => false,
+                }
+            })?;
             self.settle(s, SETTLE_MAX)?;
         } else {
             self.settle(s, ACTION_SETTLE_MAX)?;
