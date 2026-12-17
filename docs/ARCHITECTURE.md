@@ -21,7 +21,7 @@ target ──► source::load ──► reader::extract ──► render::to_mar
 | `src/reader.rs` | `extract()` produces a `Page`. Reader mode uses `dom_smoothie`. Full mode removes `<head>`, scripts and empty links, and makes links absolute. |
 | `src/render.rs` | Builds the Markdown document; turns laid-out lines into ANSI text for styled `vefr read`. Removes a duplicated title heading. |
 | `src/layout.rs` | Lays out Markdown as wrapped, styled Ratatui `Line`s for a given width, and records each link's line and column. Re-run when the terminal is resized. |
-| `src/store.rs`  | SQLite history and bookmarks (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
+| `src/store.rs`  | SQLite history, bookmarks and saved cookies (`rusqlite`, bundled SQLite), and the Markdown for the built-in list pages. |
 | `src/links.rs`  | Numbered links: rewrites Markdown links as `[text][n]` (same URL, same number) using pulldown-cmark source offsets, and lists them. |
 | `src/mcp.rs`    | `vefr mcp`: newline-delimited JSON-RPC 2.0 over stdio (MCP). Tools `open`, `follow`, `more`, `find`, `back` over a per-session page history. |
 | `src/chrome.rs` | The heavy path: a small CDP client for headless Chrome (see [Two engines](#two-engines)). |
@@ -193,6 +193,33 @@ The reader runs actions on a worker thread like page loads. The result
 replaces the current entry (keeping the scroll position) when the URL didn't
 change, and is pushed as a new entry when it did. MCP does the same with its
 history.
+
+### Saved logins: cookies in SQLite, not a Chrome profile
+
+The obvious way to stay logged in is a persistent `--user-data-dir`. But
+Chrome allows one running instance per profile: a second vefr (an MCP server
+while the reader is open) would hand its window to the first Chrome and
+exit. So the profile stays temporary, and cookies live in the `cookies`
+table of `vefr.db`, as the JSON objects CDP returns, keyed by name, domain
+and path:
+
+- **Loading.** When the browser starts with saved logins on
+  (`chrome::use_saved_logins`), `Storage.setCookies` gets every unexpired
+  saved cookie (falling back to one at a time if the batch is rejected).
+  Partitioned cookies are skipped: they're tied to one embedding site, and
+  logins don't use them.
+- **Saving.** After every page, every action and at shutdown,
+  `Storage.getCookies` gives the browser's cookies; they're upserted. Saving
+  is best-effort: a busy database never fails a page load.
+- **Forgetting.** Each process remembers which cookies it saw at its last
+  save. One that has gone since (a logout, an expiry) is deleted from the
+  table. Cookies other processes saved are never touched, so processes
+  running at once merge instead of overwriting each other.
+- **Who uses them.** The reader and `vefr read` by default (`--private` to
+  opt out); `vefr mcp` only with `--logins`, because an agent with your
+  cookies acts as you.
+- **The file** is set to mode 600 on open, and SQLite waits up to 3 s for a
+  lock, since several processes share it.
 
 A side effect: sites with good accessibility will look good in Vefr, and sites
 without it won't.

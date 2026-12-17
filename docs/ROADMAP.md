@@ -34,7 +34,7 @@ Each stage should be useful by itself.
 - [x] Launch and manage headless Chromium (`--js`, `J`, MCP `js=true`)
 - [x] Render the accessibility tree as widgets (`--ax`, `A`, MCP `mode: "ax"`; see [ARCHITECTURE.md](ARCHITECTURE.md))
 - [x] Forms: clicking, typing, choosing, submitting (MCP `click`, `type`, `select`)
-- [ ] Cookies and persistent sessions (stay logged in)
+- [x] Cookies and persistent sessions (stay logged in: `vefr logins`, `--private`, `vefr mcp --logins`)
 - [x] Detect when a page needs JavaScript and suggest the heavy path
 
 ## Later, maybe

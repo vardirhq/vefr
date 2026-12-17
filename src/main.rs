@@ -49,6 +49,11 @@ struct BrowseArgs {
     /// accessibility tree, with form controls. Implies --js.
     #[arg(long)]
     ax: bool,
+
+    /// Don't use or save logins: start the browser with no cookies and keep
+    /// none of the ones it gets.
+    #[arg(long)]
+    private: bool,
 }
 
 #[derive(Subcommand)]
@@ -65,7 +70,21 @@ enum Command {
         clear: bool,
     },
     /// Run an MCP server on stdin/stdout, so AI agents can browse with Vefr.
-    Mcp,
+    Mcp {
+        /// Let the agent use your saved logins (and save new ones). Off by
+        /// default: the agent's browser starts with no cookies.
+        #[arg(long)]
+        logins: bool,
+    },
+    /// List sites with saved logins (browser cookies): `domain<TAB>cookies<TAB>expires`.
+    Logins {
+        /// Forget the logins for this domain and its subdomains.
+        #[arg(long, value_name = "DOMAIN", conflicts_with = "clear")]
+        remove: Option<String>,
+        /// Forget all saved logins.
+        #[arg(long)]
+        clear: bool,
+    },
     /// List bookmarks (newest first): `when<TAB>url<TAB>title`.
     Bookmarks {
         /// Remove the bookmark for this URL instead of listing.
@@ -106,6 +125,11 @@ struct ReadArgs {
     #[arg(long, conflicts_with = "full")]
     ax: bool,
 
+    /// Don't use or save logins: start the browser with no cookies and keep
+    /// none of the ones it gets.
+    #[arg(long)]
+    private: bool,
+
     /// Wrap styled output at this many columns (default: terminal width, max 100).
     #[arg(short, long)]
     width: Option<usize>,
@@ -133,11 +157,13 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Read(args)) => {
+            chrome::use_saved_logins(!args.private);
             let result = read(args);
             chrome::shutdown();
             result
         }
-        Some(Command::Mcp) => {
+        Some(Command::Mcp { logins }) => {
+            chrome::use_saved_logins(logins);
             let result = mcp::serve();
             chrome::shutdown();
             result
@@ -163,7 +189,36 @@ fn run(cli: Cli) -> Result<()> {
             print_items(&store.bookmarks()?);
             Ok(())
         }
-        None => browse(cli.browse),
+        Some(Command::Logins { remove, clear }) => {
+            let store = store::Store::open()?;
+            if clear {
+                let n = store.clear_logins()?;
+                eprintln!("Forgot {}.", cookies(n));
+            } else if let Some(domain) = remove {
+                match store.remove_logins(&domain)? {
+                    0 => anyhow::bail!("no saved logins for {domain}"),
+                    n => eprintln!("Forgot {} for {domain}.", cookies(n)),
+                }
+            } else {
+                for site in store.logins()? {
+                    let expires = site.expires.as_deref().unwrap_or("session");
+                    println!("{}\t{}\t{expires}", site.domain, site.cookies);
+                }
+            }
+            Ok(())
+        }
+        None => {
+            chrome::use_saved_logins(!cli.browse.private);
+            browse(cli.browse)
+        }
+    }
+}
+
+fn cookies(n: usize) -> String {
+    if n == 1 {
+        "1 cookie".into()
+    } else {
+        format!("{n} cookies")
     }
 }
 
@@ -198,6 +253,7 @@ fn browse(args: BrowseArgs) -> Result<()> {
                     full: args.full,
                     js: args.js,
                     ax: args.ax,
+                    private: args.private,
                     width: None,
                     base: None,
                 })
