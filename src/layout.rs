@@ -1,7 +1,8 @@
 //! Lay out Markdown as wrapped, styled terminal lines, remembering where each link is.
 //!
-//! This is what the interactive reader draws. Unlike `termimad` (used by `vefr read`),
-//! it records the screen position of every link so they can be given hint labels.
+//! The interactive reader draws these lines, and styled `vefr read` prints them
+//! as ANSI text. Every link's screen position is recorded so the reader can
+//! draw hint labels and follow mouse clicks.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
@@ -397,6 +398,7 @@ impl Builder {
         let mut x = prefix.width();
         let mut line_has_word = false;
         let mut prev_link = None;
+        let mut prev_style = None;
 
         for (mut word, style, link, space_before) in words {
             let space_w = usize::from(space_before && line_has_word);
@@ -409,7 +411,7 @@ impl Builder {
             }
             if space_before && line_has_word {
                 // Keep the underline going between words of the same link.
-                let s = if link.is_some() && prev_link == link {
+                let s = if prev_link == link && prev_style == Some(style) {
                     style
                 } else {
                     Style::default()
@@ -446,6 +448,7 @@ impl Builder {
             x += word.width();
             spans.push(Span::styled(word, style));
             prev_link = link;
+            prev_style = Some(style);
             line_has_word = true;
         }
         self.push_line(Line::from(spans));

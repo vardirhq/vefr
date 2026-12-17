@@ -132,11 +132,15 @@ Both modes share the same pipeline:
    or read a file or stdin.
 2. **Extract**: a Readability port ([`dom_smoothie`]) finds the main content.
    If it can't, or with `--full`, the whole page is cleaned up and used instead.
-3. **Convert**: [`htmd`] turns HTML into Markdown.
-4. **Render**: `vefr read` prints the Markdown as is or styled with
-   [`termimad`]. The interactive reader lays out the Markdown itself
-   ([`pulldown-cmark`] → [Ratatui] lines) so it knows where every link is on
-   screen.
+3. **Convert**: a tidy-up pass removes hidden elements (dialogs, `hidden`,
+   `aria-hidden`), SVG icons, images without alt text, empty links and empty
+   list items, and flattens links that wrap block elements (a timestamp and a
+   headline, say) into one line of text. Then [`htmd`] turns the HTML into
+   Markdown.
+4. **Render**: the Markdown is printed as is, or laid out by Vefr's own
+   renderer ([`pulldown-cmark`] → [Ratatui] lines). The interactive reader
+   draws those lines, and knows where every link is on screen; styled
+   `vefr read` output prints the same lines with ANSI escapes.
 
 No JavaScript runs. Pages that build their content in the browser (many single-page
 apps) will come out empty or thin for now. See the
@@ -159,6 +163,5 @@ cargo run -- https://example.com      # interactive
 
 [`dom_smoothie`]: https://crates.io/crates/dom_smoothie
 [`htmd`]: https://crates.io/crates/htmd
-[`termimad`]: https://crates.io/crates/termimad
 [`pulldown-cmark`]: https://crates.io/crates/pulldown-cmark
 [Ratatui]: https://ratatui.rs

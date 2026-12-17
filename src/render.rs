@@ -1,5 +1,8 @@
 //! Output: plain Markdown, or Markdown styled for the terminal.
 
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+
 use crate::reader::Page;
 
 /// Render a page as a self-contained Markdown document.
@@ -42,18 +45,94 @@ fn strip_leading_title<'a>(body: &'a str, title: &str) -> &'a str {
 }
 
 /// Print Markdown with terminal styling, wrapped to `width` columns.
-pub fn print_styled(markdown: &str, width: Option<usize>) {
+/// Markdown styled for the terminal (ANSI escapes), wrapped to `width`
+/// columns. Uses the same layout as the interactive reader.
+pub fn styled(markdown: &str, width: Option<usize>) -> String {
     let width = width.unwrap_or_else(|| {
-        let (cols, _) = termimad::terminal_size();
+        let cols = ratatui::crossterm::terminal::size().map_or(80, |(c, _)| c);
         (cols as usize).clamp(40, 100)
     });
-    let skin = termimad::MadSkin::default();
-    print!("{}", skin.text(markdown, Some(width)));
+    let mut out = String::new();
+    for line in crate::layout::layout(markdown, width).lines {
+        out.push_str(&ansi_line(&line));
+        out.push('\n');
+    }
+    out
+}
+
+/// One line as text with ANSI escapes, emitting codes only where the style changes.
+fn ansi_line(line: &Line) -> String {
+    let mut out = String::new();
+    let mut current = Style::default();
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        if style != current {
+            if current != Style::default() {
+                out.push_str("\x1b[0m");
+            }
+            out.push_str(&sgr(style));
+            current = style;
+        }
+        out.push_str(&span.content);
+    }
+    if current != Style::default() {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// The SGR escape sequence for `style` (empty for the default style).
+fn sgr(style: Style) -> String {
+    let mut codes: Vec<String> = Vec::new();
+    for (modifier, code) in [
+        (Modifier::BOLD, "1"),
+        (Modifier::DIM, "2"),
+        (Modifier::ITALIC, "3"),
+        (Modifier::UNDERLINED, "4"),
+        (Modifier::CROSSED_OUT, "9"),
+    ] {
+        if style.add_modifier.contains(modifier) {
+            codes.push(code.into());
+        }
+    }
+    if let Some(c) = style.fg.and_then(color_code) {
+        codes.push(c.to_string());
+    }
+    if let Some(c) = style.bg.and_then(color_code) {
+        codes.push((c + 10).to_string());
+    }
+    if codes.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[{}m", codes.join(";"))
+    }
+}
+
+fn color_code(color: Color) -> Option<u8> {
+    Some(match color {
+        Color::Black => 30,
+        Color::Red => 31,
+        Color::Green => 32,
+        Color::Yellow => 33,
+        Color::Blue => 34,
+        Color::Magenta => 35,
+        Color::Cyan => 36,
+        Color::Gray => 37,
+        Color::DarkGray => 90,
+        Color::White => 97,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_output_only_emits_codes_on_style_changes() {
+        let out = styled("plain words here and **bold words here**", Some(80));
+        assert_eq!(out, "plain words here and \x1b[1mbold words here\x1b[0m\n");
+    }
 
     #[test]
     fn markdown_has_title_meta_and_no_duplicate_heading() {
